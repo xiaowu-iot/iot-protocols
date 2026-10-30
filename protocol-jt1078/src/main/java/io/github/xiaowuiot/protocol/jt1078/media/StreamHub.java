@@ -56,6 +56,13 @@ public class StreamHub {
          * 浏览器拉流时：校验平台签发的播放令牌
          */
         boolean allowPlay(String key, String token);
+
+        /**
+         * 浏览器发起对讲时：校验对讲令牌。对讲会往终端下发声音，平台应只认对讲接口签发的令牌；默认和拉流一样校验
+         */
+        default boolean allowTalk(String key, String token) {
+            return allowPlay(key, token);
+        }
     }
 
     /** 没配置时一律拒绝：媒体端口对外开放，不能谁都能推、谁都能看 */

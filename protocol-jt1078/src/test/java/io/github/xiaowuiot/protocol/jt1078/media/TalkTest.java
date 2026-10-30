@@ -60,6 +60,11 @@ class TalkTest {
 
             @Override
             public boolean allowPlay(String key, String token) {
+                return "ok".equals(token) || "view".equals(token);
+            }
+
+            @Override
+            public boolean allowTalk(String key, String token) {
                 return "ok".equals(token);
             }
         });
@@ -116,6 +121,11 @@ class TalkTest {
         Channel bad = connectWs("bad", new CopyOnWriteArrayList<>());
         bad.closeFuture().await(2000);
         assertTrue(!bad.isActive(), "令牌不对要拒绝");
+
+        // 只能看视频的令牌：不能对讲
+        Channel viewOnly = connectWs("view", new CopyOnWriteArrayList<>());
+        viewOnly.closeFuture().await(2000);
+        assertTrue(!viewOnly.isActive(), "播放令牌不能用来对讲");
 
         List<ByteBuf> toBrowser = new CopyOnWriteArrayList<>();
         Channel ws = connectWs("ok", toBrowser);

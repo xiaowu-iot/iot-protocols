@@ -328,7 +328,7 @@ public class MediaServer {
          */
         private void talk(ChannelHandlerContext ctx, FullHttpRequest req, QueryStringDecoder qs, String k) {
             List<String> token = qs.parameters().get("token");
-            if (!hub.authorizer().allowPlay(k, token == null || token.isEmpty() ? "" : token.get(0))) {
+            if (!hub.authorizer().allowTalk(k, token == null || token.isEmpty() ? "" : token.get(0))) {
                 respond(ctx, HttpResponseStatus.FORBIDDEN, "forbidden");
                 return;
             }
