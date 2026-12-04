@@ -30,6 +30,33 @@ public final class Hj1239 {
     private Hj1239() {
     }
 
+    /**
+     * 车辆登入 0x01：采集时间 6 | 登入流水号 WORD | SIM 卡 ICCID 20（以标准原文为准）。
+     * 登出 0x04、校时 0x05 的数据单元和 GB/T 32960 一样，用 {@link Gb32960.Logout}、{@link Gb32960.TimeSync}
+     */
+    public static final class Login {
+        public LocalDateTime time;
+        public int serial;
+        public String iccid;
+
+        public static Login decode(byte[] d) {
+            ByteBuf b = Unpooled.wrappedBuffer(d);
+            Login l = new Login();
+            l.time = GbFrame.readTime(b);
+            l.serial = b.readableBytes() >= 2 ? b.readUnsignedShort() : 0;
+            l.iccid = b.readableBytes() >= 20 ? b.readCharSequence(20, StandardCharsets.US_ASCII).toString().trim() : "";
+            return l;
+        }
+
+        public static byte[] encode(LocalDateTime time, int serial, String iccid) {
+            ByteBuf b = Unpooled.buffer(28);
+            GbFrame.writeTime(b, time);
+            b.writeShort(serial);
+            Gb32960.writeAscii(b, iccid, 20);
+            return Gb32960.bytes(b);
+        }
+    }
+
     public static final class Realtime {
         public LocalDateTime time;
         public int flow;

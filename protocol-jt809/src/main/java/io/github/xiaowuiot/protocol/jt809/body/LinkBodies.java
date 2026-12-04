@@ -163,4 +163,66 @@ public final class LinkBodies {
             return "DownConnectRsp{result=" + result + '}';
         }
     }
+
+    /**
+     * 从链路注销请求 0x9003：校验码 UINT32（以标准原文为准）
+     */
+    public static final class DownDisconnectReq implements Body {
+        public final long verifyCode;
+
+        public DownDisconnectReq(long verifyCode) {
+            this.verifyCode = verifyCode;
+        }
+
+        public static DownDisconnectReq decode(ByteBuf b) {
+            return new DownDisconnectReq(b.readUnsignedInt());
+        }
+
+        @Override
+        public void encode(ByteBuf out) {
+            out.writeInt((int) verifyCode);
+        }
+
+        @Override
+        public String toString() {
+            return "DownDisconnectReq{verifyCode=" + verifyCode + '}';
+        }
+    }
+
+    /**
+     * 只有一个字节代码的链路通知：
+     * <pre>
+     * 0x1007 主链路断开通知     错误代码：0 主链路断开，1 其他原因
+     * 0x9007 从链路断开通知     错误代码：0 连不上下级平台给的 IP 和端口，1 上级平台客户端与下级平台服务端断开，2 其他原因
+     * 0x1008 / 0x9008 主动关闭链路通知   原因：0 网关重启，1 其他原因
+     * </pre>
+     * 代码含义以标准原文为准，各地上级平台可能有扩展。
+     */
+    public static final class LinkInform implements Body {
+        public static final int MAIN_LINK_BROKEN = 0;
+        public static final int CANNOT_CONNECT = 0;
+        public static final int DISCONNECTED = 1;
+        public static final int GATEWAY_RESTART = 0;
+        public static final int OTHER = 1;
+
+        public final int code;
+
+        public LinkInform(int code) {
+            this.code = code;
+        }
+
+        public static LinkInform decode(ByteBuf b) {
+            return new LinkInform(b.readUnsignedByte());
+        }
+
+        @Override
+        public void encode(ByteBuf out) {
+            out.writeByte(code);
+        }
+
+        @Override
+        public String toString() {
+            return "LinkInform{code=" + code + '}';
+        }
+    }
 }

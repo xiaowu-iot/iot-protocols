@@ -175,6 +175,93 @@ public final class AudioCodec {
         return out;
     }
 
+    /**
+     * 16 位小端 PCM 编成 G.711U（μ 律）：对讲下行给只支持 μ 律的终端
+     */
+    public static byte[] pcmToUlaw(byte[] pcmLe) {
+        byte[] out = new byte[pcmLe.length / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = ulaw((short) ((pcmLe[2 * i] & 0xFF) | (pcmLe[2 * i + 1] << 8)));
+        }
+        return out;
+    }
+
+    public static byte[] pcmToUlaw(short[] pcm) {
+        byte[] out = new byte[pcm.length];
+        for (int i = 0; i < pcm.length; i++) {
+            out[i] = ulaw(pcm[i]);
+        }
+        return out;
+    }
+
+    /**
+     * 16 位小端 PCM 编成 IMA ADPCM（1078 的 ADPCMA），格式和 {@link #toPcm} 的解码一致：
+     * 4 字节状态（初始预测值 16 位小端、步长索引、保留 0）| 每字节两个采样，低 4 位在前。
+     * <p>
+     * 每帧单独编码：初始预测值取第一个采样、步长索引从 0 开始，帧和帧之间不传递状态，所以一帧内开头几个采样的误差稍大。
+     * 采样数是奇数时最后补一个 0
+     */
+    public static byte[] pcmToImaAdpcm(byte[] pcmLe) {
+        int n = pcmLe.length / 2;
+        byte[] out = new byte[4 + (n + 1) / 2];
+        int predictor = n > 0 ? (short) ((pcmLe[0] & 0xFF) | (pcmLe[1] << 8)) : 0;
+        int index = 0;
+        out[0] = (byte) predictor;
+        out[1] = (byte) (predictor >> 8);
+        out[2] = 0;
+        out[3] = 0;
+        for (int i = 0; i < n; i++) {
+            int sample = (short) ((pcmLe[2 * i] & 0xFF) | (pcmLe[2 * i + 1] << 8));
+            int step = STEP[index];
+            int diff = sample - predictor;
+            int nibble = 0;
+            if (diff < 0) {
+                nibble = 8;
+                diff = -diff;
+            }
+            // 和解码完全对称地重建预测值，编码端和解码端的状态才能一致
+            int delta = step >> 3;
+            if (diff >= step) {
+                nibble |= 4;
+                diff -= step;
+                delta += step;
+            }
+            if (diff >= step >> 1) {
+                nibble |= 2;
+                diff -= step >> 1;
+                delta += step >> 1;
+            }
+            if (diff >= step >> 2) {
+                nibble |= 1;
+                delta += step >> 2;
+            }
+            predictor += (nibble & 8) != 0 ? -delta : delta;
+            predictor = Math.max(-32768, Math.min(32767, predictor));
+            index = Math.max(0, Math.min(88, index + INDEX[nibble]));
+            int o = 4 + i / 2;
+            out[o] = (byte) ((i & 1) == 0 ? (out[o] & 0xF0) | nibble : (out[o] & 0x0F) | (nibble << 4));
+        }
+        return out;
+    }
+
+    private static byte ulaw(int pcm) {
+        int sign = 0;
+        if (pcm < 0) {
+            sign = 0x80;
+            pcm = -pcm;
+        }
+        if (pcm > 32635) {
+            pcm = 32635;
+        }
+        pcm += 0x84;
+        int exponent = 7;
+        for (int mask = 0x4000; (pcm & mask) == 0 && exponent > 0; mask >>= 1) {
+            exponent--;
+        }
+        int mantissa = (pcm >> (exponent + 3)) & 0x0F;
+        return (byte) ~(sign | (exponent << 4) | mantissa);
+    }
+
     private static byte alaw(int pcm) {
         int mask;
         if (pcm >= 0) {

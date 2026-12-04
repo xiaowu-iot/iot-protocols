@@ -1,0 +1,185 @@
+package io.github.xiaowuiot.protocol.gb32960.server;
+
+import io.github.xiaowuiot.protocol.gb32960.Gb32960;
+import io.github.xiaowuiot.protocol.gb32960.GbFrame;
+import io.github.xiaowuiot.protocol.gb32960.GbFrameDecoder;
+import io.github.xiaowuiot.protocol.gb32960.GbFrameEncoder;
+import io.github.xiaowuiot.protocol.gb32960.Hj1239;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
+import org.junit.jupiter.api.Test;
+
+import java.net.Socket;
+import java.time.Clock;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class Gb32960ServerTest {
+
+    private static final String VIN = "LGXCE6CB1N0000001";
+    private static final LocalDateTime T = LocalDateTime.of(2026, 12, 1, 9, 30, 15);
+    private static final LocalDateTime PLATFORM_NOW = LocalDateTime.of(2026, 12, 1, 9, 30, 20);
+    private static final Clock CLOCK = Clock.fixed(PLATFORM_NOW.toInstant(ZoneOffset.ofHours(8)), ZoneOffset.ofHours(8));
+
+    private final List<GbFrame> received = new ArrayList<>();
+
+    private EmbeddedChannel channel(Gb32960Server server) {
+        EmbeddedChannel ch = new EmbeddedChannel();
+        server.getTcpServer().initPipeline(ch.pipeline());
+        return ch;
+    }
+
+    private Gb32960Server.Builder builder() {
+        return Gb32960Server.builder().port(0).clock(CLOCK).loginFilter((vin, f) -> vin.startsWith("LGX"))
+                .listener((session, frame) -> {
+                    received.add(frame);
+                    return CompletableFuture.completedFuture(null);
+                });
+    }
+
+    @Test
+    void gb32960LoginRealtimeHeartbeatTimeSyncLogout() {
+        Gb32960Server server = builder().build();
+        EmbeddedChannel ch = channel(server);
+
+        GbFrame r = send(ch, new GbFrame(Gb32960.LOGIN, GbFrame.CMD, VIN, GbFrame.PLAIN,
+                Gb32960.Login.encode(T, 3, "89860000000000000001")));
+        assertEquals(GbFrame.OK, r.response);
+        assertEquals(T, Gb32960.TimeSync.decode(r.data), "登入应答带回请求里的时间");
+        assertNotNull(server.getSessions().get(VIN));
+
+        Gb32960.Realtime rt = new Gb32960.Realtime();
+        rt.time = T;
+        assertNull(send(ch, new GbFrame(Gb32960.REALTIME, GbFrame.CMD, VIN, GbFrame.PLAIN, rt.encode())), "实时信息不应答");
+
+        assertEquals(GbFrame.OK, send(ch, new GbFrame(Gb32960.HEARTBEAT, GbFrame.CMD, VIN, GbFrame.PLAIN, Gb32960.heartbeat())).response);
+
+        GbFrame sync = send(ch, new GbFrame(Gb32960.TIME_SYNC, GbFrame.CMD, VIN, GbFrame.PLAIN, Gb32960.TimeSync.request()));
+        assertEquals(GbFrame.OK, sync.response);
+        assertEquals(PLATFORM_NOW, Gb32960.TimeSync.decode(sync.data));
+
+        GbFrame out = send(ch, new GbFrame(Gb32960.LOGOUT, GbFrame.CMD, VIN, GbFrame.PLAIN, Gb32960.Logout.encode(T, 3)));
+        assertEquals(GbFrame.OK, out.response);
+        assertNull(server.getSessions().get(VIN));
+        assertEquals(5, received.size());
+
+        // 登出后再发心跳：要先重新登入
+        assertEquals(GbFrame.ERROR, send(ch, new GbFrame(Gb32960.HEARTBEAT, GbFrame.CMD, VIN, GbFrame.PLAIN, new byte[0])).response);
+        ch.finishAndReleaseAll();
+    }
+
+    @Test
+    void rejectedLoginAndDataBeforeLogin() {
+        Gb32960Server server = builder().build();
+        EmbeddedChannel ch = channel(server);
+        assertEquals(GbFrame.ERROR, send(ch, new GbFrame(Gb32960.HEARTBEAT, GbFrame.CMD, VIN, GbFrame.PLAIN, new byte[0])).response);
+        GbFrame r = send(ch, new GbFrame(Gb32960.LOGIN, GbFrame.CMD, "XXX00000000000001", GbFrame.PLAIN,
+                Gb32960.Login.encode(T, 1, "89860000000000000001")));
+        assertEquals(GbFrame.ERROR, r.response);
+        assertNull(server.getSessions().get("XXX00000000000001"));
+        assertTrue(received.isEmpty());
+        ch.finishAndReleaseAll();
+    }
+
+    @Test
+    void listenerFailureMeansNoReply() {
+        CompletableFuture<Void> failed = new CompletableFuture<>();
+        failed.completeExceptionally(new IllegalStateException("存储不可用"));
+        Gb32960Server server = Gb32960Server.builder().port(0).listener((s, f) -> failed).build();
+        EmbeddedChannel ch = channel(server);
+        assertNull(send(ch, new GbFrame(Gb32960.LOGIN, GbFrame.CMD, VIN, GbFrame.PLAIN,
+                Gb32960.Login.encode(T, 1, "89860000000000000001"))));
+        assertTrue(ch.isActive());
+        ch.finishAndReleaseAll();
+    }
+
+    @Test
+    void hj1239SharesTheServer() {
+        Gb32960Server server = builder().dialect(Gb32960Server.Dialect.HJ1239).build();
+        EmbeddedChannel ch = channel(server);
+        GbFrame r = send(ch, new GbFrame(Hj1239.LOGIN, GbFrame.CMD, VIN, GbFrame.PLAIN, Hj1239.Login.encode(T, 9, "89860000000000000009")));
+        assertEquals(GbFrame.OK, r.response);
+        assertNotNull(server.getSessions().get(VIN));
+        assertEquals("hj1239", server.getSessions().get(VIN).getProtocol());
+        Hj1239.Login back = Hj1239.Login.decode(received.get(0).data);
+        assertEquals(9, back.serial);
+        assertEquals("89860000000000000009", back.iccid);
+
+        GbFrame sync = send(ch, new GbFrame(Hj1239.TIME_SYNC, GbFrame.CMD, VIN, GbFrame.PLAIN, Gb32960.TimeSync.request()));
+        assertEquals(PLATFORM_NOW, Gb32960.TimeSync.decode(sync.data));
+        // HJ 1239 没有 0x07 心跳：交给监听器，不应答
+        assertNull(send(ch, new GbFrame(0x07, GbFrame.CMD, VIN, GbFrame.PLAIN, new byte[0])));
+        assertEquals(3, received.size());
+        ch.finishAndReleaseAll();
+    }
+
+    @Test
+    void encoderAndDataUnits() {
+        EmbeddedChannel enc = new EmbeddedChannel(new GbFrameEncoder());
+        enc.writeOutbound(new GbFrame(Gb32960.LOGOUT, GbFrame.CMD, VIN, GbFrame.PLAIN, Gb32960.Logout.encode(T, 42)));
+        ByteBuf bytes = enc.readOutbound();
+        EmbeddedChannel dec = new EmbeddedChannel(new GbFrameDecoder());
+        dec.writeInbound(bytes);
+        GbFrame f = dec.readInbound();
+        Gb32960.Logout l = Gb32960.Logout.decode(f.data);
+        assertEquals(T, l.time);
+        assertEquals(42, l.serial);
+
+        byte[] login = Gb32960.Login.encode(T, 5, "89860000000000000001", Arrays.asList("BAT001", "BAT002"));
+        Gb32960.Login back = Gb32960.Login.decode(login);
+        assertEquals(Arrays.asList("BAT001", "BAT002"), back.systemCodes);
+        // 不带储能系统编码时和原来的编码一样
+        assertArrayEquals(Gb32960.Login.encode(T, 5, "89860000000000000001"),
+                Gb32960.Login.encode(T, 5, "89860000000000000001", new ArrayList<String>()));
+        assertEquals(0, Gb32960.heartbeat().length);
+        enc.finishAndReleaseAll();
+        dec.finishAndReleaseAll();
+    }
+
+    @Test
+    void realPortAndRawRecordingOff() throws Exception {
+        Gb32960Server server = builder().bindAddress("127.0.0.1").rawRecording(false).build();
+        EmbeddedChannel ch = channel(server);
+        assertNull(ch.pipeline().get("rawRecorder"));
+        ch.finishAndReleaseAll();
+        server.start();
+        try {
+            assertNotEquals(0, server.getPort());
+            try (Socket s = new Socket("127.0.0.1", server.getPort())) {
+                assertTrue(s.isConnected());
+            }
+        } finally {
+            server.stop();
+        }
+    }
+
+    /**
+     * 终端发一帧，返回平台的应答（没有应答返回 null）
+     */
+    private static GbFrame send(EmbeddedChannel ch, GbFrame frame) {
+        ByteBuf in = Unpooled.buffer();
+        frame.encode(in);
+        ch.writeInbound(in);
+        ByteBuf out = ch.readOutbound();
+        if (out == null) {
+            return null;
+        }
+        EmbeddedChannel dec = new EmbeddedChannel(new GbFrameDecoder());
+        dec.writeInbound(out);
+        GbFrame reply = dec.readInbound();
+        dec.finishAndReleaseAll();
+        return reply;
+    }
+}

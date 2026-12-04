@@ -41,6 +41,12 @@ public final class ActiveSafetyExtension {
     private ActiveSafetyExtension() {
     }
 
+    /**
+     * 登记主动安全的附加信息解析和消息解码，进程里调一次就行，重复调用没有副作用。
+     * <p>
+     * 808 接入服务要在启动前显式调用（登记后 0x0200 的 0x64~0x67 附加信息解析成报警对象，不登记是原始字节）；
+     * {@link AttachmentServer} 创建时会自动调用，不需要再调。
+     */
     public static synchronized void register() {
         if (registered) {
             return;
@@ -61,6 +67,10 @@ public final class ActiveSafetyExtension {
         BodyDecoders.register(FILE_UPLOAD_COMPLETE, AttachmentBodies.FileInfo::decode);
         BodyDecoders.register(FILE_UPLOAD_RESULT, AttachmentBodies.UploadResult::decode);
         registered = true;
+    }
+
+    public static boolean isRegistered() {
+        return registered;
     }
 
     public static synchronized void unregister() {

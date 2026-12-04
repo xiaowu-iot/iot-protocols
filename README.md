@@ -10,7 +10,7 @@
 | `protocol-adas` | JT/T 808 主动安全（苏标基线 + 粤标等地方标准） | ADAS、DSM、胎压、盲区报警解析，报警标识号长度自动识别；报警附件服务（0x9208 / 0x1210 / 0x1211 / 0x1212 / 0x9212，按偏移拼装、缺口补传） |
 | `protocol-jt809` | JT/T 809-2011 / 2019 | 主从双链路、登录和链路保持、数据体加密、断线缓存补报、车辆注册和定位、报警、查岗督办、拍照；上级平台端 |
 | `protocol-gb19056` | GB/T 19056 | 行驶记录仪采集命令、数据块解析（经 808 的 0x8700 / 0x0700 传输） |
-| `protocol-gb32960` | GB/T 32960、HJ 1239 | 新能源车、重型车排放：帧编解码、登入登出、实时和补发数据解析 |
+| `protocol-gb32960` | GB/T 32960、HJ 1239 | 新能源车、重型车排放：帧编解码、登入登出心跳校时、实时和补发数据解析，接入服务 `Gb32960Server` |
 | `protocol-hj212` | HJ 212-2005 / 2017 / 2025 | 实时和历史数据、反控命令、CRC；2025 版 Flag 识别、SM4 解密、心跳 |
 | `protocol-slp` | SLP（示例） | 一个虚构的智能储物柜私有协议，演示怎样从零设计私有二进制协议，见 [PROTOCOL.md](protocol-slp/PROTOCOL.md) |
 
@@ -108,6 +108,9 @@ flowchart TB
 - **会话**：鉴权（或第一条合法数据）之后才有会话；同一设备号在新连接上线时关闭旧连接。212 默认一条连接只认第一个通过校验的 MN，换了 MN 的数据直接丢弃（防冒用），可以关掉。
 - **连接防护**：可以配总连接数、单个 IP 连接数的上限，超过的新连接直接断开；808 连上之后限定时间（默认 60 秒）内不鉴权就断开。
 - **应答匹配**：下发时先登记再发送，应答按"设备号 + 流水号"（或按消息类型）对回；超时、发送失败都会让调用方立刻拿到结果。
+- **原始报文记录可关**：`TcpServer.setRawRecording(false)`（各服务的 Builder 里是 `rawRecording(false)`），上层自己记录原始报文时关掉，省一份内存；默认打开。
+- **端口 0**：配置成 0 时由系统分配端口，`getPort()` 启动后返回实际绑定的端口。
+- **虚拟线程**：启停、809 链路这些要等待的地方不用 Netty 的 `sync()` / `await()`（内部是 `synchronized` + `Object.wait`，JDK 21~23 上会钉住载体线程），改用 `NettyFutures` 和 `ReentrantLock`。
 
 ### 2. JT/T 808
 
@@ -199,6 +202,15 @@ flowchart TD
     G -. 终端发 0x0005 补传请求 .-> R["按包序号重发缺的分包"]
 ```
 
+- 终端应答（0x0001、0x0104、0x0201、0x0107……）默认只交给等它的调用方；`Jt808Server.builder().notifyResponses(true)` 后，匹配完也交给 `Jt808MessageListener`，方便记录指令执行结果（包括没人等的迟到应答）。
+- `pipelineCustomizer(p -> ...)` 可以往流水线里插自己的 Handler，比如 `p.addAfter("jt808FrameDecoder", "frameTap", tap)` 做帧级旁路记录。
+
+#### 2.4 电子围栏的 2019 版字段
+
+设置区域 / 路线（0x8600 ~ 0x8606）在 2019 版多了：区域项末尾的夜间最高速度（区域属性 bit1 为 1 才有）、名称长度 WORD + 名称；路线是每个拐点末尾的路段夜间最高速度和路线末尾的名称。编解码按消息头的版本决定带不带这些字段，发给 2013 版终端时不编码，不会错位（字段位置以标准原文为准）。
+
+0x0608 查询区域应答里有多个区域或路线时全部解析：`AreaQuery.Response.getItems()` / `getAreas()` / `getRoutes()`，`getData()` 仍然是第一个。
+
 ### 3. JT/T 808 主动安全（报警附件）
 
 ```mermaid
@@ -235,6 +247,10 @@ sequenceDiagram
 
 苏标、粤标的区别主要在终端 ID 长度（7 / 30 字节），报警标识号因此是 16 / 39 字节，解码时按长度自动识别，平台下发 0x9208 时跟着终端上报的格式走（`Dialect`）。
 
+- **先存储、再回完成**：上图是同步回调 `AttachmentListener`，先回 0x9212 完成再交给平台，存储失败附件就丢了。用 `AttachmentServer.builder().asyncListener(...)`，回调返回 `CompletionStage`，存储成功才回 0x9212 完成；失败回 0x9212 补传整个文件，终端从头重传。
+- **可配置**：Builder 里有端口、空闲超时、IO 线程数、单文件上限、数据帧上限、全局在途字节上限、连接上限。
+- **扩展登记**：`AttachmentServer` 创建时自动调用 `ActiveSafetyExtension.register()`（附件端口不登记就解不了 0x1210~0x1212）；808 接入服务上的 0x64~0x67 报警附加信息仍要在启动前显式调用一次，因为登记会改变 0x0200 附加信息的解析结果。
+
 
 ### 4. JT/T 1078 音视频
 
@@ -264,6 +280,12 @@ flowchart TB
     ZLM -->|"FLV、HLS、RTSP、WebRTC"| X3["第三方播放器、其他系统、大量观众"]
     HUB -.-> IDLE["⑥ 没人看了（宽限期到）或等不到推流：<br/>StreamHub.onIdle → VideoService 通过 808 下发 0x9102 / 0x9202 关闭"]
 ```
+
+- **SIM 卡号长度自动识别**：优先看包尾是不是正好接着下一个帧头；第一个包单独到达时不再干等，一种长度的包完整、卡号是合法 BCD、通道号在 1~37、另一种长度已经说不通，就直接用前一种。
+- **不起 HTTP 端口**：`httpPort` 传 `MediaServer.NO_HTTP`，FLV 由自己的 Web 服务通过 `hub().subscribe` 分发；`livePort()` / `httpPort()` 返回实际端口。
+- **流标识**：`setStreamKeyFunction((包, 是否回放) -> ...)` 自定义，默认 `手机号_通道`、回放加 `_pb`。
+- **FLV 头**：新观看者的 FLV 文件头没写进去时，等下一个关键帧，按"文件头 → 序列头 → 关键帧"的顺序补发，不会先收到画面。
+- `StreamHub(宽限期, 等推流, Clock)` 可以注入时钟，配合 `checkTimeouts()` 测试超时；`MediaStream.setPublishing` 已公开。
 
 #### 4.2 实时视频时序
 
@@ -428,6 +450,7 @@ sequenceDiagram
 ```
 
 - `MediaServer.sendAudio(流, G.711A)`：往终端发声音；`setTalkHisiHeader(false)` 去掉海思头（终端播出来是杂音时试试）
+- 终端只支持 μ 律或 ADPCM 时：`AudioCodec.pcmToUlaw` / `pcmToImaAdpcm` 编码，再用 `sendAudio(流, 负载类型, 数据)` 发
 - 浏览器只在 https（或 localhost）下允许使用麦克风
 
 ### 5. JT/T 809 上下级平台
@@ -485,6 +508,11 @@ flowchart TD
 
 数据体加密：每条消息随机一个密钥，按 M1、IA1、IC1 做伪随机异或；2019 版数据头多 8 字节 UTC 时间戳（30 字节）。
 
+- **帧长上限**：默认 4MB（以前 64KB，0x1502 拍照应答整张照片在一帧里，大照片收齐之前就被丢了），`Jt809Codecs.addTo(…, maxFrameLength)` 或平台类的 `setMaxFrameLength` 可改。
+- **链路通知和从链路动态信息**：0x1007 / 0x1008 / 0x9007 / 0x9008（`LinkBodies.LinkInform`）、0x9003（`DownDisconnectReq`）、0x9004、0x9200（`ExgMsg.decodeDown`，解析 0x9202~0x9204）。默认解码器保持原来的行为（这些消息是原始字节），`addTo(…, maxFrameLength, true)` 才解析；`Jt809LowerPlatform` / `Jt809UpperPlatform` 内部已经打开。
+- **下级平台**：自己不处理的业务和子业务交给 `Callbacks.onUnhandled`；`sendMain(业务类型, 数据体)` 通过主链路发任意业务消息；收到 0x9003 自动回 0x9004。
+- **上级平台（模拟）**：`addLower(用户名, 口令, 链路参数)` 接多个下级平台，按接入码区分（加密参数各自独立）；从链路断开或连不上时通过主链路发 0x9007，并按 3、6、12……最长 60 秒退避重连；`dropDownLink` 可以模拟从链路故障。
+
 
 ### 6. GB/T 32960 新能源车 / HJ 1239 重型车排放
 
@@ -512,6 +540,16 @@ sequenceDiagram
 ```
 
 应答标志：0xFE 表示请求，0x01 成功、0x02 错误、0x03 VIN 重复。按 VIN 和车辆档案对应，同一辆车的 808 定位和 32960 数据合在一起。
+
+接入服务 `Gb32960Server`，用法和 `Jt808Server` 一样（端口、空闲超时、连接上限、监听器、`loginFilter` 登入校验），HJ 1239 用同一个类：
+
+```java
+Gb32960Server gb = Gb32960Server.builder().port(32960).loginFilter((vin, f) -> 档案里有).listener((session, frame) -> ...).build();
+Gb32960Server hj = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1239).port(1239).listener(...).build();
+```
+
+登入后才有会话（按 VIN）；登入、登出、心跳、校时在监听器返回的 future 成功后应答，失败不回、等终端重发。
+编码：`GbFrameEncoder`，数据单元 `Gb32960.Login` / `Logout` / `heartbeat()` / `TimeSync`、`Hj1239.Login`。
 
 
 ### 7. GB/T 19056 行驶记录仪（经 808 传输）

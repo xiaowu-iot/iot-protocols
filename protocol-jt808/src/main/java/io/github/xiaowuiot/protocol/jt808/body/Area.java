@@ -55,6 +55,20 @@ public interface Area {
     boolean activeAt(LocalDateTime t);
 
     /**
+     * 夜间最高速度（2019 版新增），没有返回 0
+     */
+    default int nightMaxSpeed() {
+        return 0;
+    }
+
+    /**
+     * 区域名称（2019 版新增），没有返回 null
+     */
+    default String name() {
+        return null;
+    }
+
+    /**
      * 类型 + ID，区分不同类型的同号区域
      */
     default String key() {

@@ -44,6 +44,8 @@ public final class Gb32960 {
         public LocalDateTime time;
         public int serial;
         public String iccid;
+        /** 可充电储能系统编码（子系统数 × 编码长度），没有为空 */
+        public final List<String> systemCodes = new ArrayList<>();
 
         public static Login decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
@@ -51,22 +53,102 @@ public final class Gb32960 {
             l.time = GbFrame.readTime(b);
             l.serial = b.readUnsignedShort();
             l.iccid = b.readableBytes() >= 20 ? b.readCharSequence(20, StandardCharsets.US_ASCII).toString().trim() : "";
+            if (b.readableBytes() >= 2) {
+                int n = b.readUnsignedByte();
+                int m = b.readUnsignedByte();
+                for (int i = 0; i < n && m > 0 && b.readableBytes() >= m; i++) {
+                    l.systemCodes.add(b.readCharSequence(m, StandardCharsets.US_ASCII).toString().trim());
+                }
+            }
             return l;
         }
 
         public static byte[] encode(LocalDateTime time, int serial, String iccid) {
+            return encode(time, serial, iccid, new ArrayList<String>());
+        }
+
+        /**
+         * 带可充电储能系统编码：子系统数 BYTE | 编码长度 BYTE | 编码 × 子系统数（所有编码按最长的那个补齐，以标准原文为准）
+         */
+        public static byte[] encode(LocalDateTime time, int serial, String iccid, List<String> systemCodes) {
             ByteBuf b = Unpooled.buffer();
             GbFrame.writeTime(b, time);
             b.writeShort(serial);
-            byte[] ic = new byte[20];
-            byte[] src = iccid.getBytes(StandardCharsets.US_ASCII);
-            System.arraycopy(src, 0, ic, 0, Math.min(20, src.length));
-            b.writeBytes(ic);
-            b.writeByte(0).writeByte(0);
-            byte[] out = new byte[b.readableBytes()];
-            b.readBytes(out);
-            return out;
+            writeAscii(b, iccid, 20);
+            int m = 0;
+            for (String c : systemCodes) {
+                m = Math.max(m, c.length());
+            }
+            b.writeByte(systemCodes.size()).writeByte(m);
+            for (String c : systemCodes) {
+                writeAscii(b, c, m);
+            }
+            return bytes(b);
         }
+    }
+
+    /** 车辆登出 0x04：登出时间 6 | 登出流水号 WORD（和登入流水号一致） */
+    public static final class Logout {
+        public LocalDateTime time;
+        public int serial;
+
+        public static Logout decode(byte[] d) {
+            ByteBuf b = Unpooled.wrappedBuffer(d);
+            Logout l = new Logout();
+            l.time = GbFrame.readTime(b);
+            l.serial = b.readableBytes() >= 2 ? b.readUnsignedShort() : 0;
+            return l;
+        }
+
+        public static byte[] encode(LocalDateTime time, int serial) {
+            ByteBuf b = Unpooled.buffer(8);
+            GbFrame.writeTime(b, time);
+            b.writeShort(serial);
+            return bytes(b);
+        }
+    }
+
+    /** 心跳 0x07：数据单元为空，平台回成功应答 */
+    public static byte[] heartbeat() {
+        return new byte[0];
+    }
+
+    /**
+     * 终端校时 0x08：请求的数据单元为空；平台应答的数据单元是平台当前时间 6 字节（北京时间）。HJ 1239 的 0x05 格式相同
+     */
+    public static final class TimeSync {
+        private TimeSync() {
+        }
+
+        public static byte[] request() {
+            return new byte[0];
+        }
+
+        public static byte[] reply(LocalDateTime platformTime) {
+            ByteBuf b = Unpooled.buffer(6);
+            GbFrame.writeTime(b, platformTime);
+            return bytes(b);
+        }
+
+        /**
+         * 应答里的平台时间，没有时间（空数据单元）返回 null
+         */
+        public static LocalDateTime decode(byte[] d) {
+            return d.length >= 6 ? GbFrame.readTime(Unpooled.wrappedBuffer(d)) : null;
+        }
+    }
+
+    static void writeAscii(ByteBuf b, String s, int length) {
+        byte[] fixed = new byte[length];
+        byte[] src = (s == null ? "" : s).getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(src, 0, fixed, 0, Math.min(length, src.length));
+        b.writeBytes(fixed);
+    }
+
+    static byte[] bytes(ByteBuf b) {
+        byte[] out = new byte[b.readableBytes()];
+        b.readBytes(out);
+        return out;
     }
 
     public static final class Motor {

@@ -13,6 +13,11 @@ import java.util.List;
  * <p>
  * SIM 卡号的长度：2016 版是 6 字节；部分按 808-2019 做的终端是 10 字节。simLength 传 0 表示自动识别：
  * 两种长度各算一遍，看哪种的"数据类型、分包标记、数据体长度"合理，并且包尾正好接着下一个帧头。
+ * <p>
+ * 下一个帧头还没到（第一个包单独到达，或者终端发得慢）时不干等：一种长度的包已经完整、各字段都说得通，
+ * 另一种长度已经能确定不对，就直接用前一种。"说得通"指：SIM 卡号每个半字节都是 0~9（BCD）、
+ * 逻辑通道号在 1~37 之间（JT/T 1078 表 2）、包尾后面已到的字节是帧头 30 31 63 64 的开头。
+ * 长度猜错时卡号、通道号、数据类型都会错开 4 个字节，随机数据同时满足这几条的概率很低；两种都说得通时仍然等下一个帧头。
  */
 public class Jt1078PacketDecoder extends AbstractFrameDecoder {
 
@@ -85,10 +90,16 @@ public class Jt1078PacketDecoder extends AbstractFrameDecoder {
      */
     static int detect(ByteBuf in, int start) {
         boolean need = false;
-        for (int sl : new int[]{6, 10}) {
+        // 每种长度的判断结果：REJECT 确定不对，UNLIKELY 数据不够但字段说不通，WAIT 数据不够，PLAUSIBLE 包完整且字段都说得通（还没看到下一个帧头）
+        int[] state = new int[2];
+        int[] lengths = {6, 10};
+        for (int i = 0; i < 2; i++) {
+            int sl = lengths[i];
+            state[i] = REJECT;
             int typeIndex = start + 8 + sl + 1;
             if (typeIndex >= in.writerIndex()) {
                 need = true;
+                state[i] = WAIT;
                 continue;
             }
             int typeByte = in.getUnsignedByte(typeIndex);
@@ -100,6 +111,7 @@ public class Jt1078PacketDecoder extends AbstractFrameDecoder {
             int headerLength = Jt1078Packet.headerLength(sl, dataType);
             if (start + headerLength > in.writerIndex()) {
                 need = true;
+                state[i] = plausible(in, start, sl) ? WAIT : UNLIKELY;
                 continue;
             }
             int bodyLength = in.getUnsignedShort(start + headerLength - 2);
@@ -114,8 +126,45 @@ public class Jt1078PacketDecoder extends AbstractFrameDecoder {
                 continue;
             }
             need = true;
+            boolean fields = plausible(in, start, sl);
+            state[i] = !fields ? UNLIKELY : end <= in.writerIndex() && magicPrefix(in, end) ? PLAUSIBLE : WAIT;
+        }
+        // 下一个帧头还没到：只有一种长度说得通、另一种已经确定不对时，不再等
+        if (state[0] == PLAUSIBLE && state[1] != WAIT && state[1] != PLAUSIBLE) {
+            return 6;
+        }
+        if (state[1] == PLAUSIBLE && state[0] != WAIT && state[0] != PLAUSIBLE) {
+            return 10;
         }
         return need ? -1 : 0;
+    }
+
+    private static final int REJECT = 0;
+    private static final int WAIT = 1;
+    private static final int PLAUSIBLE = 2;
+    /** 数据还不够，但已到的卡号、通道号说不通：只用来给另一种长度让路，本身不算确定不对 */
+    private static final int UNLIKELY = 3;
+
+    /** 包尾后面已经到了的几个字节（不到 4 个）是不是帧头的开头 */
+    private static boolean magicPrefix(ByteBuf in, int end) {
+        for (int i = end; i < in.writerIndex(); i++) {
+            if (in.getByte(i) != MAGIC[i - end]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** SIM 卡号是 BCD，逻辑通道号 1~37 */
+    private static boolean plausible(ByteBuf in, int start, int sl) {
+        for (int i = start + 8; i < start + 8 + sl; i++) {
+            int b = in.getUnsignedByte(i);
+            if ((b >> 4) > 9 || (b & 0x0F) > 9) {
+                return false;
+            }
+        }
+        int channel = in.getUnsignedByte(start + 8 + sl);
+        return channel >= 1 && channel <= 37;
     }
 
     public int getSimLength() {

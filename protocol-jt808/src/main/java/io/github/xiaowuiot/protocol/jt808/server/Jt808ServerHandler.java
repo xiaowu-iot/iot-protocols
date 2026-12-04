@@ -67,6 +67,20 @@ public class Jt808ServerHandler extends SimpleChannelInboundHandler<Jt808Message
         this.authTimeoutSeconds = authTimeoutSeconds;
     }
 
+    /**
+     * 终端对平台指令的应答（0x0001、0x0104、0x0201、0x0107 等）交给指令发送器匹配之后，是否也通知 {@link Jt808MessageListener}。
+     * 默认不通知；平台要记录指令执行结果（包括没人等的迟到应答）时打开。监听器的返回值被忽略，这些消息本来就不回应答
+     */
+    private volatile boolean notifyResponses;
+
+    public void setNotifyResponses(boolean notifyResponses) {
+        this.notifyResponses = notifyResponses;
+    }
+
+    public boolean isNotifyResponses() {
+        return notifyResponses;
+    }
+
     public Jt808ServerHandler(SessionManager sessions, Jt808AuthService authService,
                               Jt808CommandSender commandSender, Jt808MessageListener listener) {
         this.sessions = sessions;
@@ -151,6 +165,10 @@ public class Jt808ServerHandler extends SimpleChannelInboundHandler<Jt808Message
                 // 终端对平台指令的应答，不需要再回应答
                 if (!commandSender.onResponse(session, msg)) {
                     log.debug("{} 收到无人等待的应答 {}", session, msg);
+                }
+                if (notifyResponses) {
+                    // 先完成等应答的 future 再通知：监听器里看到的指令状态已经是最终结果
+                    notifyListener(session, msg);
                 }
                 break;
             case MessageId.QUESTION_ANSWER:

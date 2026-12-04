@@ -91,6 +91,8 @@ public class MediaStream {
     private static final class Sub {
         final Subscriber s;
         boolean waitingKey;
+        /** FLV 文件头没写进去：任何 tag 之前都要先补发文件头，否则播放器认不出这是 FLV */
+        boolean needFileHeader;
         /** 序列头没写进去：下一个关键帧之前要先补发序列头 */
         boolean needHeader;
         /** AAC 的音频序列头（AudioSpecificConfig）已经发过 */
@@ -111,7 +113,13 @@ public class MediaStream {
         }
         Sub sub = new Sub(s);
         subs.add(sub);
-        s.write(FlvMuxer.header(alloc, false));
+        if (!s.write(FlvMuxer.header(alloc, false))) {
+            // 文件头都没写进去：后面的序列头、画面一律等下一个关键帧，先补文件头再发
+            sub.needFileHeader = true;
+            sub.needHeader = true;
+            sub.waitingKey = true;
+            return;
+        }
         if (sequenceHeader == null) {
             sub.waitingKey = true;
             sub.needHeader = true;
@@ -207,6 +215,11 @@ public class MediaStream {
             sequenceHeader = hevc ? FlvMuxer.hevcSequenceHeader(alloc, vps, sps, pps, ts)
                     : FlvMuxer.avcSequenceHeader(alloc, sps, pps, ts);
             for (Sub sub : subs) {
+                if (sub.needFileHeader) {
+                    // 文件头还没补上：序列头留到下一个关键帧和文件头一起发
+                    sub.needHeader = true;
+                    continue;
+                }
                 if (!sub.s.write(sequenceHeader.retainedDuplicate())) {
                     sub.needHeader = true;
                     sub.waitingKey = true;
@@ -235,6 +248,12 @@ public class MediaStream {
             if (sub.waitingKey) {
                 if (!key) {
                     continue;
+                }
+                if (sub.needFileHeader) {
+                    if (!sub.s.write(FlvMuxer.header(alloc, false))) {
+                        continue;
+                    }
+                    sub.needFileHeader = false;
                 }
                 if (sub.needHeader) {
                     if (!sub.s.write(sequenceHeader.retainedDuplicate())) {
@@ -443,7 +462,10 @@ public class MediaStream {
         return publishing;
     }
 
-    void setPublishing(boolean publishing) {
+    /**
+     * 有没有终端在推这路流。{@link StreamHub} 推流、停推时会设置；不经过 StreamHub 自己管理流时（比如自己的收流入口）手动设置
+     */
+    public void setPublishing(boolean publishing) {
         this.publishing = publishing;
     }
 

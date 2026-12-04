@@ -1,5 +1,6 @@
 package io.github.xiaowuiot.protocol.jt809.link;
 
+import io.github.xiaowuiot.protocol.codec.util.NettyFutures;
 import io.github.xiaowuiot.protocol.jt809.Jt809Config;
 import io.github.xiaowuiot.protocol.jt809.Jt809Message;
 import io.github.xiaowuiot.protocol.jt809.body.ExgMsg;
@@ -45,6 +46,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 809 下级平台（企业平台）这一侧：把车辆数据转发给上级平台（政府监管平台）。
@@ -108,6 +110,17 @@ public class Jt809LowerPlatform {
          */
         default void onPostQuery(PlatformMsg.PostQuery query) {
         }
+
+        /**
+         * 这个类自己不处理的消息：从链路上不认识的业务和子业务（0x9200 动态信息交换、0x9400 / 0x9500 / 0x9600 下的其他子业务等），
+         * 主链路上的链路通知（0x9007 从链路断开通知等）。需要的话用 {@link #sendMain} 回应答。
+         * 在 IO 线程上调用，不能阻塞
+         *
+         * @param msg      完整消息，数据体已经按 {@link Jt809Codecs.Decoder#decodeBody(int, io.netty.buffer.ByteBuf, boolean)} 解析
+         * @param downLink 是不是从链路上收到的
+         */
+        default void onUnhandled(Jt809Message msg, boolean downLink) {
+        }
     }
 
     /**
@@ -164,6 +177,11 @@ public class Jt809LowerPlatform {
     private final List<Supervision> pendingSupervisions = new CopyOnWriteArrayList<>();
     private final Deque<Pending> buffer = new ArrayDeque<>();
     /**
+     * 保护 buffer 和补报任务。用锁而不是 synchronized：sendLocation 可能在虚拟线程上调用，synchronized 会钉住载体线程
+     */
+    private final ReentrantLock bufferLock = new ReentrantLock();
+    private volatile int maxFrameLength = Jt809Codecs.MAX_FRAME_LENGTH;
+    /**
      * 每秒发出的定位点数，按秒分桶，用来和上级平台的 0x9101 对账
      */
     private final Map<Long, LongAdder> sentPerSecond = new ConcurrentHashMap<>();
@@ -204,15 +222,25 @@ public class Jt809LowerPlatform {
         this.callbacks = callbacks;
     }
 
+    /**
+     * 帧长上限（转义后的线路字节数），start 之前设置。默认 {@link Jt809Codecs#MAX_FRAME_LENGTH}
+     */
+    public void setMaxFrameLength(int maxFrameLength) {
+        this.maxFrameLength = maxFrameLength;
+    }
+
     public void start() throws InterruptedException {
-        downLinkServer = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
+        ChannelFuture bind = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel ch) {
-                        Jt809Codecs.addTo(ch.pipeline(), config);
+                        Jt809Codecs.addTo(ch.pipeline(), config, maxFrameLength, true);
                         ch.pipeline().addLast(new DownLinkHandler());
                     }
-                }).bind(downLinkBind == null ? new InetSocketAddress(downLinkPort) : new InetSocketAddress(downLinkBind, downLinkPort)).sync().channel();
+                }).bind(downLinkBind == null ? new InetSocketAddress(downLinkPort) : new InetSocketAddress(downLinkBind, downLinkPort));
+        // 不用 sync()：它内部是 Object.wait，在虚拟线程上会钉住载体线程
+        NettyFutures.sync(bind);
+        downLinkServer = bind.channel();
         log.info("809 从链路服务端已启动，端口 {}", downLinkPort);
         connectMainLink();
     }
@@ -221,8 +249,8 @@ public class Jt809LowerPlatform {
         stopped = true;
         if (mainLink != null && mainLink.isActive()) {
             // 主动断开前先发注销，上级平台就知道这是正常下线，不是故障
-            mainLink.writeAndFlush(new Jt809Message(Jt809Message.UP_DISCONNECT_REQ, serial.incrementAndGet(),
-                    new LinkBodies.DisconnectReq(userId, password))).awaitUninterruptibly(1, TimeUnit.SECONDS);
+            NettyFutures.awaitUninterruptibly(mainLink.writeAndFlush(new Jt809Message(Jt809Message.UP_DISCONNECT_REQ,
+                    serial.incrementAndGet(), new LinkBodies.DisconnectReq(userId, password))), 1, TimeUnit.SECONDS);
             mainLink.close();
         }
         if (downLinkServer != null) {
@@ -378,8 +406,13 @@ public class Jt809LowerPlatform {
         return droppedLocations.sum();
     }
 
-    public synchronized int bufferedLocations() {
-        return buffer.size();
+    public int bufferedLocations() {
+        bufferLock.lock();
+        try {
+            return buffer.size();
+        } finally {
+            bufferLock.unlock();
+        }
     }
 
     /**
@@ -389,7 +422,22 @@ public class Jt809LowerPlatform {
         return lastReconcile;
     }
 
-    private boolean sendMain(int msgId, LinkBodies.Body body) {
+    /**
+     * 通过主链路发送任意业务消息（这个类没有封装的业务，比如 0x1200 下的其他子业务、0x1007 通知）。
+     * 主链路没登录或写缓冲积压时返回 false，不缓存
+     */
+    public boolean sendMain(int msgId, LinkBodies.Body body) {
+        return writeMain(msgId, body);
+    }
+
+    /**
+     * 同 {@link #sendMain(int, LinkBodies.Body)}，数据体是已经编码好的字节（null 表示没有数据体）
+     */
+    public boolean sendMain(int msgId, byte[] body) {
+        return writeMain(msgId, body);
+    }
+
+    private boolean writeMain(int msgId, Object body) {
         Channel ch = mainLink;
         if (!loggedIn || ch == null || !ch.isActive() || !ch.isWritable()) {
             return false;
@@ -400,28 +448,43 @@ public class Jt809LowerPlatform {
 
     // ==================== 缓存和补报 ====================
 
-    private synchronized void enqueue(Pending p) {
-        if (buffer.size() >= MAX_BUFFERED) {
-            // 缓存满了丢最早的：越早的数据，上级平台越不在乎（考核一般按天算，太久远的补上来也没用）
-            buffer.pollFirst();
-            droppedLocations.increment();
+    private void enqueue(Pending p) {
+        bufferLock.lock();
+        try {
+            if (buffer.size() >= MAX_BUFFERED) {
+                // 缓存满了丢最早的：越早的数据，上级平台越不在乎（考核一般按天算，太久远的补上来也没用）
+                buffer.pollFirst();
+                droppedLocations.increment();
+            }
+            buffer.addLast(p);
+        } finally {
+            bufferLock.unlock();
         }
-        buffer.addLast(p);
     }
 
-    private synchronized List<Pending> drain(int max) {
-        List<Pending> list = new ArrayList<>(Math.min(max, buffer.size()));
-        while (list.size() < max && !buffer.isEmpty()) {
-            list.add(buffer.pollFirst());
+    private List<Pending> drain(int max) {
+        bufferLock.lock();
+        try {
+            List<Pending> list = new ArrayList<>(Math.min(max, buffer.size()));
+            while (list.size() < max && !buffer.isEmpty()) {
+                list.add(buffer.pollFirst());
+            }
+            return list;
+        } finally {
+            bufferLock.unlock();
         }
-        return list;
     }
 
-    private synchronized void startResend() {
-        if (resendTask != null && !resendTask.isDone()) {
-            return;
+    private void startResend() {
+        bufferLock.lock();
+        try {
+            if (resendTask != null && !resendTask.isDone()) {
+                return;
+            }
+            resendTask = group.scheduleAtFixedRate(this::resendTick, 200, 200, TimeUnit.MILLISECONDS);
+        } finally {
+            bufferLock.unlock();
         }
-        resendTask = group.scheduleAtFixedRate(this::resendTick, 200, 200, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -433,11 +496,14 @@ public class Jt809LowerPlatform {
         }
         List<Pending> batch = drain(RESEND_PER_TICK);
         if (batch.isEmpty()) {
-            synchronized (this) {
+            bufferLock.lock();
+            try {
                 if (buffer.isEmpty() && resendTask != null) {
                     resendTask.cancel(false);
                     log.info("补报完成，累计补报 {} 个定位", resentLocations.sum());
                 }
+            } finally {
+                bufferLock.unlock();
             }
             return;
         }
@@ -461,10 +527,13 @@ public class Jt809LowerPlatform {
                     for (int w = v + 1; w < vehicles.size(); w++) {
                         rest.addAll(vehicles.get(w));
                     }
-                    synchronized (this) {
+                    bufferLock.lock();
+                    try {
                         for (int j = rest.size() - 1; j >= 0; j--) {
                             buffer.addFirst(rest.get(j));
                         }
+                    } finally {
+                        bufferLock.unlock();
                     }
                     return;
                 }
@@ -513,7 +582,7 @@ public class Jt809LowerPlatform {
                     protected void initChannel(SocketChannel ch) {
                         // 3 个链路保持周期都没收到任何数据（包括 0x1006），按断线处理：半开连接上写出去的定位会白白丢掉
                         ch.pipeline().addLast(new io.netty.handler.timeout.IdleStateHandler(Math.max(30, linkTestSeconds * 3), 0, 0, TimeUnit.SECONDS));
-                        Jt809Codecs.addTo(ch.pipeline(), config);
+                        Jt809Codecs.addTo(ch.pipeline(), config, maxFrameLength, true);
                         ch.pipeline().addLast(new MainLinkHandler());
                     }
                 }).connect(upperHost, upperPort).addListener((ChannelFuture f) -> {
@@ -593,6 +662,7 @@ public class Jt809LowerPlatform {
                     break;
                 default:
                     log.info("809 主链路收到 {}", msg);
+                    unhandled(msg, false);
             }
         }
 
@@ -655,23 +725,30 @@ public class Jt809LowerPlatform {
                 case Jt809Message.DOWN_LINKTEST_REQ:
                     ctx.writeAndFlush(new Jt809Message(Jt809Message.DOWN_LINKTEST_RSP, serial.incrementAndGet(), null));
                     break;
+                case Jt809Message.DOWN_DISCONNECT_REQ:
+                    // 上级平台注销从链路：回应答，连接由上级平台断开
+                    log.info("809 上级平台注销从链路 {}", msg.<Object>getBody());
+                    ctx.writeAndFlush(new Jt809Message(Jt809Message.DOWN_DISCONNECT_RSP, serial.incrementAndGet(), null));
+                    unhandled(msg, true);
+                    break;
                 case Jt809Message.DOWN_PLATFORM_MSG:
-                    onPlatformMsg(msg.getBody());
+                    onPlatformMsg(msg);
                     break;
                 case Jt809Message.DOWN_WARN_MSG:
-                    onWarnMsg(msg.getBody());
+                    onWarnMsg(msg);
                     break;
                 case Jt809Message.DOWN_CTRL_MSG:
-                    onCtrlMsg(msg.getBody());
+                    onCtrlMsg(msg);
                     break;
                 case Jt809Message.DOWN_BASE_MSG:
-                    onBaseMsg(msg.getBody());
+                    onBaseMsg(msg);
                     break;
                 case Jt809Message.DOWN_TOTAL_RECV_BACK_MSG:
                     reconcile(msg.getBody());
                     break;
                 default:
                     log.info("809 从链路收到 {}", msg);
+                    unhandled(msg, true);
             }
         }
 
@@ -689,7 +766,19 @@ public class Jt809LowerPlatform {
         }
     }
 
-    private void onPlatformMsg(PlatformMsg p) {
+    /**
+     * 交给使用方处理；回调抛异常不能影响链路
+     */
+    private void unhandled(Jt809Message msg, boolean downLink) {
+        try {
+            callbacks.onUnhandled(msg, downLink);
+        } catch (RuntimeException e) {
+            log.warn("809 onUnhandled 处理 {} 抛出异常", msg, e);
+        }
+    }
+
+    private void onPlatformMsg(Jt809Message msg) {
+        PlatformMsg p = msg.getBody();
         if (p.getSubType() == PlatformMsg.POST_QUERY_REQ) {
             PlatformMsg.PostQuery q = p.getData();
             if (pendingQueries.size() >= MAX_PENDING) {
@@ -707,12 +796,15 @@ public class Jt809LowerPlatform {
             sendMain(Jt809Message.UP_PLATFORM_MSG, new PlatformMsg(PlatformMsg.INFO_ACK, info.infoId));
         } else {
             log.info("809 从链路收到平台消息 {}", p);
+            unhandled(msg, true);
         }
     }
 
-    private void onWarnMsg(VehicleMsg m) {
+    private void onWarnMsg(Jt809Message msg) {
+        VehicleMsg m = msg.getBody();
         if (m.getSubType() != VehicleBodies.URGE_TODO_REQ) {
             log.info("809 从链路收到报警消息 {}", m);
+            unhandled(msg, true);
             return;
         }
         VehicleBodies.UrgeTodo u = m.getData();
@@ -724,9 +816,11 @@ public class Jt809LowerPlatform {
         callbacks.onUrgeTodo(m.getPlate(), m.getPlateColor(), u);
     }
 
-    private void onCtrlMsg(VehicleMsg m) {
+    private void onCtrlMsg(Jt809Message msg) {
+        VehicleMsg m = msg.getBody();
         if (m.getSubType() != VehicleBodies.TAKE_PHOTO_REQ) {
             log.info("809 从链路收到车辆监管消息 {}", m);
+            unhandled(msg, true);
             return;
         }
         VehicleBodies.TakePhotoReq req = m.getData();
@@ -742,9 +836,11 @@ public class Jt809LowerPlatform {
         });
     }
 
-    private void onBaseMsg(VehicleMsg m) {
+    private void onBaseMsg(Jt809Message msg) {
+        VehicleMsg m = msg.getBody();
         if (m.getSubType() != VehicleBodies.STATIC_INFO_REQ) {
             log.info("809 从链路收到静态信息消息 {}", m);
+            unhandled(msg, true);
             return;
         }
         Map<String, String> info = callbacks.staticInfo(m.getPlate(), m.getPlateColor());

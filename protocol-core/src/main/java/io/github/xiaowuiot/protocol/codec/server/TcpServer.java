@@ -2,8 +2,10 @@ package io.github.xiaowuiot.protocol.codec.server;
 
 import io.github.xiaowuiot.protocol.codec.stats.IoStats;
 import io.github.xiaowuiot.protocol.codec.stats.RawMessageRecorder;
+import io.github.xiaowuiot.protocol.codec.util.NettyFutures;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPipeline;
@@ -19,7 +21,10 @@ import io.netty.handler.timeout.IdleStateHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -43,10 +48,15 @@ public class TcpServer {
     private final IoStats ioStats = new IoStats();
     private final RawMessageRecorder rawRecorder;
     private volatile ConnectionLimiter limiter;
+    private volatile boolean rawRecording = true;
 
+    /**
+     * 启停用锁而不是 synchronized：启停时要等端口绑定、线程池关闭，在虚拟线程上调用时 synchronized 会钉住载体线程
+     */
+    private final ReentrantLock lifecycle = new ReentrantLock();
     private EventLoopGroup boss;
     private EventLoopGroup worker;
-    private Channel serverChannel;
+    private volatile Channel serverChannel;
 
     /**
      * @param name               日志里显示的名字，比如"808 接入服务"
@@ -78,12 +88,23 @@ public class TcpServer {
         }
         pipeline.addLast("idle", new IdleStateHandler(idleSeconds, 0, 0, TimeUnit.SECONDS))
                 // 统计和原始报文记录放在最前面，看到的是未经任何处理的字节
-                .addLast("ioStats", ioStats)
-                .addLast("rawRecorder", rawRecorder);
+                .addLast("ioStats", ioStats);
+        if (rawRecording) {
+            pipeline.addLast("rawRecorder", rawRecorder);
+        }
         pipelineConfigurer.accept(pipeline);
     }
 
-    public synchronized void start() throws InterruptedException {
+    public void start() throws InterruptedException {
+        lifecycle.lock();
+        try {
+            doStart();
+        } finally {
+            lifecycle.unlock();
+        }
+    }
+
+    private void doStart() throws InterruptedException {
         // Linux 上用 epoll 原生传输：比 JDK 的 NIO 少一层封装，大量连接时 CPU 和 GC 压力都更小
         boolean epoll = Epoll.isAvailable();
         boss = epoll ? new EpollEventLoopGroup(1) : new NioEventLoopGroup(1);
@@ -103,29 +124,39 @@ public class TcpServer {
                     }
                 });
         try {
-            serverChannel = (bindAddress == null || bindAddress.isEmpty() ? bootstrap.bind(port)
-                    : bootstrap.bind(bindAddress, port)).sync().channel();
-        } catch (InterruptedException | RuntimeException e) {
+            ChannelFuture bind = bindAddress == null || bindAddress.isEmpty() ? bootstrap.bind(port)
+                    : bootstrap.bind(bindAddress, port);
+            // 不用 bind().sync()：它内部是 Object.wait，在虚拟线程上会钉住载体线程
+            NettyFutures.sync(bind);
+            serverChannel = bind.channel();
+        } catch (Throwable e) {
+            // 端口被占用的 BindException 是受检异常，和 Netty 的 sync() 一样原样抛出
             worker.shutdownGracefully();
             boss.shutdownGracefully();
             throw e;
         }
-        log.info("{}已启动，{}:{}，空闲超时 {} 秒，{}", name, bindAddress == null ? "*" : bindAddress, port, idleSeconds, epoll ? "epoll" : "nio");
+        log.info("{}已启动，{}:{}，空闲超时 {} 秒，{}", name, bindAddress == null ? "*" : bindAddress, getPort(), idleSeconds, epoll ? "epoll" : "nio");
     }
 
-    public synchronized void stop() {
-        if (serverChannel == null) {
-            return;
+    public void stop() {
+        lifecycle.lock();
+        try {
+            Channel ch = serverChannel;
+            if (ch == null) {
+                return;
+            }
+            // 先停止接收新连接，再关闭已有连接，最后关闭线程池
+            NettyFutures.awaitUninterruptibly(ch.close());
+            if (beforeStop != null) {
+                beforeStop.run();
+            }
+            NettyFutures.awaitUninterruptibly(worker.shutdownGracefully(0, 5, TimeUnit.SECONDS));
+            NettyFutures.awaitUninterruptibly(boss.shutdownGracefully(0, 5, TimeUnit.SECONDS));
+            serverChannel = null;
+            log.info("{}已停止", name);
+        } finally {
+            lifecycle.unlock();
         }
-        // 先停止接收新连接，再关闭已有连接，最后关闭线程池
-        serverChannel.close().syncUninterruptibly();
-        if (beforeStop != null) {
-            beforeStop.run();
-        }
-        worker.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
-        boss.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
-        serverChannel = null;
-        log.info("{}已停止", name);
     }
 
     /**
@@ -149,7 +180,36 @@ public class TcpServer {
         this.bindAddress = bindAddress;
     }
 
+    /**
+     * 原始报文记录开关，默认打开。上层自己记录原始报文时关掉，避免同一份数据在内存里存两遍。
+     * 要在 {@link #start()} 之前设置（只影响之后建立的连接）；关掉后 {@link #getRawRecorder()} 仍可调用，只是查不到数据
+     */
+    public void setRawRecording(boolean rawRecording) {
+        this.rawRecording = rawRecording;
+    }
+
+    public boolean isRawRecording() {
+        return rawRecording;
+    }
+
+    /**
+     * 监听端口。启动后返回实际绑定的端口（配置成 0 时由系统分配），没启动时返回配置值
+     */
     public int getPort() {
+        Channel ch = serverChannel;
+        if (ch != null) {
+            SocketAddress a = ch.localAddress();
+            if (a instanceof InetSocketAddress) {
+                return ((InetSocketAddress) a).getPort();
+            }
+        }
+        return port;
+    }
+
+    /**
+     * 配置的端口（可能是 0）
+     */
+    public int getConfiguredPort() {
         return port;
     }
 

@@ -1,11 +1,13 @@
 package io.github.xiaowuiot.protocol.jt1078.media;
 
+import io.github.xiaowuiot.protocol.codec.util.NettyFutures;
 import io.github.xiaowuiot.protocol.jt1078.FrameAssembler;
 import io.github.xiaowuiot.protocol.jt1078.Jt1078Packet;
 import io.github.xiaowuiot.protocol.jt1078.Jt1078PacketDecoder;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
@@ -43,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -63,8 +66,24 @@ import java.util.regex.Pattern;
 public class MediaServer {
 
     private static final Logger log = LoggerFactory.getLogger(MediaServer.class);
-    private static final Pattern PATH = Pattern.compile(".*/live/([0-9A-Za-z_]+)\\.(flv|audio)$");
-    private static final Pattern TALK = Pattern.compile(".*/talk/([0-9A-Za-z_]+)$");
+    // 流标识允许字母、数字、下划线和连字符（自定义流标识时可能带连字符）
+    private static final Pattern PATH = Pattern.compile(".*/live/([0-9A-Za-z_\\-]+)\\.(flv|audio)$");
+    private static final Pattern TALK = Pattern.compile(".*/talk/([0-9A-Za-z_\\-]+)$");
+
+    /**
+     * 收到的码流归到哪一路流。默认是"手机号去前导 0 + _ + 通道号"，回放再加 "_pb"
+     */
+    @FunctionalInterface
+    public interface StreamKeyFunction {
+        String key(Jt1078Packet packet, boolean playback);
+    }
+
+    /**
+     * 构造时 httpPort 传它表示不起 HTTP 端口。0 仍然表示由系统分配端口，和以前一样
+     */
+    public static final int NO_HTTP = -1;
+
+    public static final StreamKeyFunction DEFAULT_STREAM_KEY = (p, playback) -> p.streamKey() + (playback ? "_pb" : "");
 
     private final StreamHub hub;
     private final String bindAddress;
@@ -82,13 +101,14 @@ public class MediaServer {
     /** 每路流的终端推流连接：对讲时平台的声音从这条连接发回给终端 */
     private final Map<String, Uplink> uplinks = new ConcurrentHashMap<>();
     private volatile boolean talkHisiHeader = true;
+    private volatile StreamKeyFunction streamKeyFunction = DEFAULT_STREAM_KEY;
 
     private static final class Uplink {
         final Channel channel;
         final String sim;
         final int simLength;
         final int logicalChannel;
-        int seq;
+        final AtomicInteger seq = new AtomicInteger();
 
         Uplink(Channel channel, String sim, int simLength, int logicalChannel) {
             this.channel = channel;
@@ -99,6 +119,7 @@ public class MediaServer {
     }
 
     /**
+     * @param httpPort  HTTP-FLV / 对讲端口；{@link #NO_HTTP}（负数）表示不起 HTTP 端口，使用方自己的 Web 服务通过 {@link #hub()} 订阅流
      * @param simLength SIM 卡号字节数：6、10，0 表示自动识别
      */
     public MediaServer(StreamHub hub, String bindAddress, int livePort, int playbackPort, int httpPort, int simLength) {
@@ -110,25 +131,35 @@ public class MediaServer {
         this.simLength = simLength;
     }
 
+    /**
+     * 自定义流标识（比如带上租户、车辆 ID），start 之前设置。HTTP 地址里的流标识只能有字母、数字、下划线和连字符
+     */
+    public void setStreamKeyFunction(StreamKeyFunction streamKeyFunction) {
+        this.streamKeyFunction = streamKeyFunction == null ? DEFAULT_STREAM_KEY : streamKeyFunction;
+    }
+
     public void start() throws InterruptedException {
         liveChannel = ingest(livePort, false);
         if (playbackPort > 0) {
             playbackChannel = ingest(playbackPort, true);
         }
-        httpChannel = new ServerBootstrap().group(boss, worker).channel(NioServerSocketChannel.class)
-                .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(256 * 1024, 2 * 1024 * 1024))
-                .childHandler(new ChannelInitializer<SocketChannel>() {
-                    @Override
-                    protected void initChannel(SocketChannel ch) {
-                        ch.pipeline().addLast(new HttpServerCodec(), new HttpObjectAggregator(8192), new HttpFlvHandler());
-                    }
-                }).bind(address(httpPort)).sync().channel();
-        log.info("1078 媒体服务已启动：实时流 {}，回放流 {}，HTTP-FLV {}，监听 {}", livePort, playbackPort, httpPort,
-                bindAddress == null ? "*" : bindAddress);
+        if (httpPort >= 0) {
+            // 不用 bind().sync()：它内部是 Object.wait，在虚拟线程上会钉住载体线程
+            httpChannel = bind(new ServerBootstrap().group(boss, worker).channel(NioServerSocketChannel.class)
+                    .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(256 * 1024, 2 * 1024 * 1024))
+                    .childHandler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel ch) {
+                            ch.pipeline().addLast(new HttpServerCodec(), new HttpObjectAggregator(8192), new HttpFlvHandler());
+                        }
+                    }), httpPort);
+        }
+        log.info("1078 媒体服务已启动：实时流 {}，回放流 {}，HTTP-FLV {}，监听 {}", livePort, playbackPort,
+                httpPort >= 0 ? String.valueOf(httpPort()) : "不启用", bindAddress == null ? "*" : bindAddress);
     }
 
     private Channel ingest(int port, boolean playback) throws InterruptedException {
-        return new ServerBootstrap().group(boss, worker).channel(NioServerSocketChannel.class)
+        return bind(new ServerBootstrap().group(boss, worker).channel(NioServerSocketChannel.class)
                 .childOption(ChannelOption.SO_RCVBUF, 256 * 1024)
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
@@ -137,7 +168,32 @@ public class MediaServer {
                                 .addLast(new Jt1078PacketDecoder(simLength))
                                 .addLast(new IngestHandler(playback));
                     }
-                }).bind(address(port)).sync().channel();
+                }), port);
+    }
+
+    private Channel bind(ServerBootstrap b, int port) throws InterruptedException {
+        ChannelFuture f = b.bind(address(port));
+        NettyFutures.sync(f);
+        return f.channel();
+    }
+
+    /**
+     * 实际监听的端口（配置成 0 时由系统分配）。没启动或没启用时返回 -1
+     */
+    public int livePort() {
+        return boundPort(liveChannel);
+    }
+
+    public int playbackPort() {
+        return boundPort(playbackChannel);
+    }
+
+    public int httpPort() {
+        return boundPort(httpChannel);
+    }
+
+    private static int boundPort(Channel c) {
+        return c != null && c.localAddress() instanceof InetSocketAddress ? ((InetSocketAddress) c.localAddress()).getPort() : -1;
     }
 
     private InetSocketAddress address(int port) {
@@ -171,23 +227,28 @@ public class MediaServer {
      * 对讲下行：平台的声音发给终端（G.711A，一帧 40 毫秒）。终端还没连上来时返回 false
      */
     public boolean sendAudio(String key, byte[] g711a) {
+        return sendAudio(key, Jt1078Packet.PT_G711A, g711a);
+    }
+
+    /**
+     * 对讲下行，指定负载类型（比如 {@link Jt1078Packet#PT_G711U}、{@link Jt1078Packet#PT_ADPCMA}），
+     * 数据用 {@link AudioCodec#pcmToUlaw} / {@link AudioCodec#pcmToImaAdpcm} 编好。终端还没连上来时返回 false
+     */
+    public boolean sendAudio(String key, int payloadType, byte[] data) {
         Uplink u = uplinks.get(key);
         if (u == null || !u.channel.isActive() || !u.channel.isWritable()) {
             return false;
         }
-        byte[] body = g711a;
+        byte[] body = data;
         if (talkHisiHeader) {
             // 海思头：00 01 长度/2 00，多数终端（海思方案）要求带
-            body = new byte[4 + g711a.length];
+            body = new byte[4 + data.length];
             body[1] = 1;
-            body[2] = (byte) (g711a.length / 2);
-            System.arraycopy(g711a, 0, body, 4, g711a.length);
+            body[2] = (byte) (data.length / 2);
+            System.arraycopy(data, 0, body, 4, data.length);
         }
-        int seq;
-        synchronized (u) {
-            seq = u.seq++ & 0xFFFF;
-        }
-        Jt1078Packet p = new Jt1078Packet(Jt1078Packet.PT_G711A, true, seq, u.sim, u.logicalChannel, Jt1078Packet.TYPE_AUDIO,
+        int seq = u.seq.getAndIncrement() & 0xFFFF;
+        Jt1078Packet p = new Jt1078Packet(payloadType, true, seq, u.sim, u.logicalChannel, Jt1078Packet.TYPE_AUDIO,
                 Jt1078Packet.ATOMIC, System.currentTimeMillis(), 0, 0, body);
         ByteBuf buf = u.channel.alloc().buffer(30 + body.length);
         p.encode(buf, u.simLength);
@@ -221,7 +282,7 @@ public class MediaServer {
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, Jt1078Packet p) {
             packets.incrementAndGet();
-            String key = p.streamKey() + (playback ? "_pb" : "");
+            String key = streamKeyFunction.key(p, playback);
             MediaStream s = streams.get(key);
             if (s == null) {
                 if (rejected.contains(key)) {

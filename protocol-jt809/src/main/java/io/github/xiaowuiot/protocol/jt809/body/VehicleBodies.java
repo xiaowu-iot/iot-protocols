@@ -349,8 +349,14 @@ public final class VehicleBodies {
     public static final class TakePhotoAck implements VehicleMsg.Data {
         public static final int UNSUPPORTED = 0;
         public static final int DONE = 1;
+        /** 完成拍照，照片稍后传送 */
+        public static final int DONE_LATER = 2;
         public static final int OFFLINE = 3;
+        /** 未拍照：镜头不可用 */
+        public static final int LENS_UNAVAILABLE = 4;
         public static final int FAILED = 5;
+        /** 车牌错误 */
+        public static final int PLATE_ERROR = 9;
         public static final int FORMAT_JPG = 1;
 
         public final int flag;

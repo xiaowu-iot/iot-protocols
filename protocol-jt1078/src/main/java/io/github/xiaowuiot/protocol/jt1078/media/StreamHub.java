@@ -3,6 +3,7 @@ package io.github.xiaowuiot.protocol.jt1078.media;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -99,6 +100,7 @@ public class StreamHub {
     });
     private final int graceSeconds;
     private final int waitSeconds;
+    private final Clock clock;
     private volatile Listener listener = key -> {
     };
     private volatile Authorizer authorizer = DENY_ALL;
@@ -109,9 +111,24 @@ public class StreamHub {
      * @param waitSeconds  观看者等终端推流最多等多久，超时断开
      */
     public StreamHub(int graceSeconds, int waitSeconds) {
+        this(graceSeconds, waitSeconds, Clock.systemUTC());
+    }
+
+    /**
+     * @param clock 判断"等推流超时"用的时钟。测试里传可调的时钟，再调 {@link #checkTimeouts()}，不用真等
+     */
+    public StreamHub(int graceSeconds, int waitSeconds, Clock clock) {
         this.graceSeconds = graceSeconds;
         this.waitSeconds = waitSeconds;
+        this.clock = clock;
         timer.scheduleWithFixedDelay(this::sweep, 5, 5, TimeUnit.SECONDS);
+    }
+
+    /**
+     * 立刻检查一遍等推流超时（平时每 5 秒自动检查一次）
+     */
+    public void checkTimeouts() {
+        sweep();
     }
 
     public void setListener(Listener listener) {
@@ -183,7 +200,7 @@ public class StreamHub {
             remove(key);
         } else {
             // 还有人在看：终端可能只是断线重连，给它一点时间（超过 waitSeconds 由 sweep 断开观看者）
-            waitingSince.put(key, System.currentTimeMillis());
+            waitingSince.put(key, clock.millis());
         }
     }
 
@@ -204,7 +221,7 @@ public class StreamHub {
         MediaStream s = streams.computeIfAbsent(key, MediaStream::new);
         cancelIdle(key);
         if (!s.isPublishing()) {
-            waitingSince.putIfAbsent(key, System.currentTimeMillis());
+            waitingSince.putIfAbsent(key, clock.millis());
         }
         s.addSubscriber(sub);
         log.info("{} 开始观看 {}，当前 {} 人", sub.id(), key, s.subscriberCount());
@@ -287,7 +304,7 @@ public class StreamHub {
      * 观看者等了很久终端都没推上来（终端不在线、网络不通），断开观看者，页面上提示失败
      */
     private synchronized void sweep() {
-        long now = System.currentTimeMillis();
+        long now = clock.millis();
         for (Map.Entry<String, Long> e : new ArrayList<>(waitingSince.entrySet())) {
             String key = e.getKey();
             MediaStream s = streams.get(key);

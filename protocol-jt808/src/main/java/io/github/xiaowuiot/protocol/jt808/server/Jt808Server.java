@@ -4,6 +4,9 @@ import io.github.xiaowuiot.protocol.codec.server.TcpServer;
 import io.github.xiaowuiot.protocol.codec.session.SessionManager;
 import io.github.xiaowuiot.protocol.jt808.codec.Jt808Codecs;
 import io.github.xiaowuiot.protocol.jt808.codec.Jt808Rsa;
+import io.netty.channel.ChannelPipeline;
+
+import java.util.function.Consumer;
 
 /**
  * 808 接入服务。
@@ -27,6 +30,8 @@ public class Jt808Server {
                 commandSender,
                 b.listener != null ? b.listener : Jt808MessageListener.NOOP);
         handler.setAuthTimeoutSeconds(b.authTimeoutSeconds);
+        handler.setNotifyResponses(b.notifyResponses);
+        Consumer<ChannelPipeline> customizer = b.pipelineCustomizer;
         this.server = new TcpServer("808 接入服务", Jt808CommandSender.PROTOCOL, b.port, b.idleSeconds, b.workerThreads,
                 pipeline -> {
                     if (b.rsa != null) {
@@ -34,10 +39,14 @@ public class Jt808Server {
                     }
                     Jt808Codecs.addTo(pipeline);
                     pipeline.addLast("handler", handler);
+                    if (customizer != null) {
+                        customizer.accept(pipeline);
+                    }
                 },
                 () -> sessions.closeAll(Jt808CommandSender.PROTOCOL));
         this.server.setBindAddress(b.bindAddress);
         this.server.setConnectionLimits(b.maxConnections, b.maxConnectionsPerIp);
+        this.server.setRawRecording(b.rawRecording);
     }
 
     /**
@@ -91,6 +100,9 @@ public class Jt808Server {
         private int maxConnections;
         private int maxConnectionsPerIp;
         private Jt808Rsa rsa;
+        private boolean notifyResponses;
+        private boolean rawRecording = true;
+        private Consumer<ChannelPipeline> pipelineCustomizer;
 
         public Builder port(int port) {
             this.port = port;
@@ -161,6 +173,40 @@ public class Jt808Server {
          */
         public Builder rsa(Jt808Rsa rsa) {
             this.rsa = rsa;
+            return this;
+        }
+
+        /**
+         * 终端对指令的应答（0x0001 通用应答、0x0104 参数、0x0201 位置、0x0107 属性等）交给指令发送器匹配之后，
+         * 也通知 {@link Jt808MessageListener}。默认 false：这些应答只交给等它的调用方
+         */
+        public Builder notifyResponses(boolean notifyResponses) {
+            this.notifyResponses = notifyResponses;
+            return this;
+        }
+
+        /**
+         * 内置的原始报文记录（每台最近 20 条），默认打开。平台自己记录原始报文时关掉，省一份内存
+         */
+        public Builder rawRecording(boolean rawRecording) {
+            this.rawRecording = rawRecording;
+            return this;
+        }
+
+        /**
+         * 每条连接的流水线装配好之后再调用，用来插入自己的 Handler。已有的 Handler 名字（按顺序）：
+         * <pre>
+         * limiter（配了连接上限才有）| idle | ioStats | rawRecorder（没关才有）|
+         * jt808FrameDecoder | jt808FrameEncoder | jt808MessageDecoder | jt808MessageEncoder | handler
+         * </pre>
+         * 比如帧级旁路记录（拿到的是反转义后的整帧 ByteBuf，只读不要改读指针，处理完 fireChannelRead 传下去）：
+         * <pre>
+         * .pipelineCustomizer(p -&gt; p.addAfter("jt808FrameDecoder", "frameTap", tap))
+         * </pre>
+         * 共享的 Handler 要标 {@code @Sharable}，否则每次新建
+         */
+        public Builder pipelineCustomizer(Consumer<ChannelPipeline> pipelineCustomizer) {
+            this.pipelineCustomizer = pipelineCustomizer;
             return this;
         }
 

@@ -13,7 +13,9 @@ import java.util.List;
  * <pre>
  * 区域 ID DWORD | 区域属性 WORD | 起始时间 BCD[6] | 结束时间 BCD[6] | 最高速度 WORD | 超速持续时间 BYTE |
  * 区域总顶点数 WORD | [顶点纬度 DWORD | 顶点经度 DWORD] × 顶点数
+ * 2019 版在顶点之后增加：夜间最高速度 WORD（区域属性 bit1 为 1 才有）| 名称长度 WORD | 区域名称 STRING
  * </pre>
+ * 2019 版字段按消息头的版本决定读写不读写（以标准原文为准）。
  * 顶点多的时候消息体会超过 1023 字节（一个顶点 8 字节，120 多个顶点就超了），要分包。
  * 删除多边形区域 0x8605 用 {@link CircleArea.Delete}。
  */
@@ -38,8 +40,19 @@ public class PolygonArea implements Jt808Body, Area {
     private final int attr;
     private final Limits limits;
     private final List<Point> points;
+    private final int nightMaxSpeed;
+    private final String name;
 
     public PolygonArea(long id, int attr, Limits limits, List<Point> points) {
+        this(id, attr, limits, points, 0, null);
+    }
+
+    /**
+     * 带 2019 版字段（夜间最高速度、区域名称）。发给 2013 版终端时这两个字段不编码
+     */
+    public PolygonArea(long id, int attr, Limits limits, List<Point> points, int nightMaxSpeed, String name) {
+        this.nightMaxSpeed = nightMaxSpeed;
+        this.name = name;
         if (points.size() < 3) {
             throw new IllegalArgumentException("多边形至少 3 个顶点");
         }
@@ -58,7 +71,15 @@ public class PolygonArea implements Jt808Body, Area {
         for (int i = 0; i < n; i++) {
             points.add(new Point(Area.readLat(b, attr), Area.readLng(b, attr)));
         }
-        return new PolygonArea(id, attr, limits, points);
+        int nightMaxSpeed = 0;
+        String name = null;
+        if (AreaFields2019.applies(h)) {
+            if ((attr & ATTR_SPEED_LIMIT) != 0) {
+                nightMaxSpeed = b.readUnsignedShort();
+            }
+            name = AreaFields2019.readName(b);
+        }
+        return new PolygonArea(id, attr, limits, points, nightMaxSpeed, name);
     }
 
     @Override
@@ -71,6 +92,12 @@ public class PolygonArea implements Jt808Body, Area {
         for (Point p : points) {
             Area.writeCoord(out, p.lat);
             Area.writeCoord(out, p.lng);
+        }
+        if (AreaFields2019.applies(h)) {
+            if ((a & ATTR_SPEED_LIMIT) != 0) {
+                out.writeShort(nightMaxSpeed);
+            }
+            AreaFields2019.writeName(out, name);
         }
     }
 
@@ -122,12 +149,22 @@ public class PolygonArea implements Jt808Body, Area {
         return limits.activeAt(t, attr);
     }
 
+    @Override
+    public int nightMaxSpeed() {
+        return nightMaxSpeed;
+    }
+
+    @Override
+    public String name() {
+        return name;
+    }
+
     public List<Point> getPoints() {
         return Collections.unmodifiableList(points);
     }
 
     @Override
     public String toString() {
-        return "Polygon{id=" + id + ", attr=" + attr + ", points=" + points + (maxSpeed() > 0 ? ", 限速" + maxSpeed() : "") + "}";
+        return "Polygon{id=" + id + (name != null ? ", name=" + name : "") + ", attr=" + attr + ", points=" + points + (maxSpeed() > 0 ? ", 限速" + maxSpeed() : "") + "}";
     }
 }

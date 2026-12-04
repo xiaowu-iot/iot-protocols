@@ -20,7 +20,8 @@ import java.util.List;
  * 区域属性：bit0 根据时间，bit1 限速，bit2 进区域报警给驾驶员，bit3 进区域报警给平台，
  * bit4 出区域报警给驾驶员，bit5 出区域报警给平台，bit6 南纬，bit7 西经，bit8 禁止开门。
  * <p>
- * 2019 版在区域项末尾增加了字段（夜间限速、区域名称等），编码前要按终端版本处理，这里没有实现。
+ * 2019 版在区域项末尾增加了 夜间最高速度 WORD（bit1 为 1 才有）| 名称长度 WORD | 区域名称 STRING，
+ * 按消息头的版本决定读写不读写（以标准原文为准），见 {@link AreaFields2019}。
  */
 public class CircleArea implements Jt808Body {
 
@@ -45,9 +46,28 @@ public class CircleArea implements Jt808Body {
         public final LocalDateTime end;
         public final int maxSpeed;
         public final int overSpeedSeconds;
+        /**
+         * 夜间最高速度（2019 版），没有为 0
+         */
+        public final int nightMaxSpeed;
+        /**
+         * 区域名称（2019 版），没有为 null
+         */
+        public final String name;
 
         public Item(long id, int attr, double lat, double lng, long radiusMeters,
                     LocalDateTime start, LocalDateTime end, int maxSpeed, int overSpeedSeconds) {
+            this(id, attr, lat, lng, radiusMeters, start, end, maxSpeed, overSpeedSeconds, 0, null);
+        }
+
+        /**
+         * 带 2019 版字段。发给 2013 版终端时这两个字段不编码
+         */
+        public Item(long id, int attr, double lat, double lng, long radiusMeters,
+                    LocalDateTime start, LocalDateTime end, int maxSpeed, int overSpeedSeconds,
+                    int nightMaxSpeed, String name) {
+            this.nightMaxSpeed = nightMaxSpeed;
+            this.name = name;
             this.id = id;
             this.attr = attr;
             this.lat = lat;
@@ -103,8 +123,19 @@ public class CircleArea implements Jt808Body {
         }
 
         @Override
+        public int nightMaxSpeed() {
+            return nightMaxSpeed;
+        }
+
+        @Override
+        public String name() {
+            return name;
+        }
+
+        @Override
         public String toString() {
-            return "Circle{id=" + id + ", attr=" + attr + ", center=" + lat + "," + lng + ", r=" + radiusMeters + "m}";
+            return "Circle{id=" + id + (name != null ? ", name=" + name : "") + ", attr=" + attr
+                    + ", center=" + lat + "," + lng + ", r=" + radiusMeters + "m}";
         }
     }
 
@@ -138,13 +169,21 @@ public class CircleArea implements Jt808Body {
                 maxSpeed = b.readUnsignedShort();
                 duration = b.readUnsignedByte();
             }
+            int nightMaxSpeed = 0;
+            String name = null;
+            if (AreaFields2019.applies(h)) {
+                if ((attr & ATTR_SPEED_LIMIT) != 0) {
+                    nightMaxSpeed = b.readUnsignedShort();
+                }
+                name = AreaFields2019.readName(b);
+            }
             if ((attr & 1 << 6) != 0) {
                 lat = -lat;
             }
             if ((attr & 1 << 7) != 0) {
                 lng = -lng;
             }
-            items.add(new Item(id, attr, lat, lng, radius, start, end, maxSpeed, duration));
+            items.add(new Item(id, attr, lat, lng, radius, start, end, maxSpeed, duration, nightMaxSpeed, name));
         }
         return new CircleArea(setType, items);
     }
@@ -173,6 +212,12 @@ public class CircleArea implements Jt808Body {
             if ((attr & ATTR_SPEED_LIMIT) != 0) {
                 out.writeShort(it.maxSpeed);
                 out.writeByte(it.overSpeedSeconds);
+            }
+            if (AreaFields2019.applies(h)) {
+                if ((attr & ATTR_SPEED_LIMIT) != 0) {
+                    out.writeShort(it.nightMaxSpeed);
+                }
+                AreaFields2019.writeName(out, it.name);
             }
         }
     }

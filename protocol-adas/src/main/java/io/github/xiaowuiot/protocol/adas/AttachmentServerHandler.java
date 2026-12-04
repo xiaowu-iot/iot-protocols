@@ -21,6 +21,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 
 /**
  * 一条附件连接的处理。每条连接一个实例，状态都在实例里。
@@ -44,6 +46,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
     private static final int MAX_FILES_IN_PROGRESS = 2;
 
     private final AttachmentListener listener;
+    private final AsyncAttachmentListener asyncListener;
     private final long maxFileSize;
     private final java.util.concurrent.atomic.AtomicLong inFlight;
     private final long maxInFlight;
@@ -54,7 +57,16 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
 
     AttachmentServerHandler(AttachmentListener listener, long maxFileSize, java.util.concurrent.atomic.AtomicLong inFlight,
                             long maxInFlight) {
+        this(listener, null, maxFileSize, inFlight, maxInFlight);
+    }
+
+    /**
+     * 两个回调只用一个：异步回调不为 null 时走"先存储、后回完成"
+     */
+    AttachmentServerHandler(AttachmentListener listener, AsyncAttachmentListener asyncListener, long maxFileSize,
+                            java.util.concurrent.atomic.AtomicLong inFlight, long maxInFlight) {
         this.listener = listener;
+        this.asyncListener = asyncListener;
         this.maxFileSize = maxFileSize;
         this.inFlight = inFlight;
         this.maxInFlight = maxInFlight;
@@ -163,6 +175,11 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
         if (c.offset < 0) {
             return;
         }
+        if (s.storing) {
+            // 正在交给平台存储，内容不能再变
+            log.warn("{} 文件 {} 正在存储，丢弃数据 {}", ctx.channel().remoteAddress(), c.name, c);
+            return;
+        }
         System.arraycopy(c.data, 0, s.data, (int) c.offset, c.data.length);
         s.received.add(new long[]{c.offset, c.offset + c.data.length});
         if (s.received.size() > 4096) {
@@ -177,12 +194,21 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
             reply(ctx, req, GeneralResponse.FAILURE);
             return;
         }
+        if (s.storing) {
+            // 终端等不到 0x9212 又发了一次 0x1212：存储完成后会统一应答，这里不重复交给平台
+            log.info("{} 文件 {} 正在存储，忽略重复的上传完成", ctx.channel().remoteAddress(), f.name);
+            return;
+        }
         List<Range> missing = s.missing();
         if (!missing.isEmpty()) {
             log.warn("{} 文件 {} 缺 {} 段，要求补传 {}", ctx.channel().remoteAddress(), f.name, missing.size(), missing);
             send(ctx, req, ActiveSafetyExtension.FILE_UPLOAD_RESULT,
                     new UploadResult(f.name, f.type, UploadResult.RESEND,
                             missing.size() > MAX_RANGES ? missing.subList(0, MAX_RANGES) : missing));
+            return;
+        }
+        if (asyncListener != null) {
+            storeAsync(ctx, req, s);
             return;
         }
         send(ctx, req, ActiveSafetyExtension.FILE_UPLOAD_RESULT,
@@ -199,6 +225,77 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
             log.info("{} 报警 {} 的 {} 个附件全部收齐", ctx.channel().remoteAddress(), info.alarmNo, info.files.size());
             listener.onAllFiles(info);
         }
+    }
+
+    /**
+     * 收齐的文件交给平台存储，存好了才回 0x9212 完成。存储失败回 0x9212 补传整个文件：
+     * 终端的文件还没删，从头再传一遍；平台这边内存里的数据保留到再次存储成功或连接断开
+     */
+    private void storeAsync(ChannelHandlerContext ctx, Jt808Header req, FileState s) {
+        AlarmAttachmentInfo alarm = info;
+        s.storing = true;
+        log.info("{} 文件 {} 收齐，{} 字节，交给平台存储", ctx.channel().remoteAddress(), s.info.name, s.data.length);
+        CompletionStage<Void> stage;
+        try {
+            stage = asyncListener.onFile(alarm, s.info, s.data);
+        } catch (RuntimeException e) {
+            stage = failed(e);
+        }
+        if (stage == null) {
+            stage = failed(new IllegalStateException("AsyncAttachmentListener.onFile 返回了 null"));
+        }
+        stage.whenComplete((v, e) -> {
+            Runnable r = () -> afterStore(ctx, req, alarm, s, e);
+            if (ctx.executor().inEventLoop()) {
+                r.run();
+            } else {
+                ctx.executor().execute(r);
+            }
+        });
+    }
+
+    private void afterStore(ChannelHandlerContext ctx, Jt808Header req, AlarmAttachmentInfo alarm, FileState s, Throwable e) {
+        s.storing = false;
+        String name = s.info.name;
+        boolean current = files.get(name) == s;
+        if (e == null) {
+            if (current) {
+                files.remove(name);
+            }
+            release(s);
+            done.add(name);
+            log.info("{} 文件 {} 存储完成", ctx.channel().remoteAddress(), name);
+            if (ctx.channel().isActive()) {
+                send(ctx, req, ActiveSafetyExtension.FILE_UPLOAD_RESULT,
+                        new UploadResult(name, s.info.type, UploadResult.COMPLETE, new ArrayList<>()));
+            }
+            boolean all = true;
+            for (FileItem item : alarm.files) {
+                all &= done.contains(item.name);
+            }
+            if (all) {
+                log.info("{} 报警 {} 的 {} 个附件全部存储完成", ctx.channel().remoteAddress(), alarm.alarmNo, alarm.files.size());
+                asyncListener.onAllFiles(alarm);
+            }
+            return;
+        }
+        if (!current || !ctx.channel().isActive()) {
+            // 连接断了（或者终端已经用新的 0x1211 从头重传）：终端下次连上来会重新上传
+            log.warn("{} 文件 {} 存储失败，连接已断开或文件已重传：{}", ctx.channel().remoteAddress(), name, e.toString());
+            release(s);
+            return;
+        }
+        log.warn("{} 文件 {} 存储失败，要求终端重传整个文件：{}", ctx.channel().remoteAddress(), name, e.toString());
+        s.received.clear();
+        List<Range> all = new ArrayList<>();
+        all.add(new Range(0, s.info.size));
+        send(ctx, req, ActiveSafetyExtension.FILE_UPLOAD_RESULT, new UploadResult(name, s.info.type, UploadResult.RESEND, all));
+    }
+
+    private static CompletionStage<Void> failed(Throwable e) {
+        CompletableFuture<Void> f = new CompletableFuture<>();
+        f.completeExceptionally(e);
+        return f;
     }
 
     @Override
@@ -231,6 +328,8 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
         final byte[] data;
         List<long[]> received = new ArrayList<>();
         boolean released;
+        /** 已交给异步回调存储、还没有结果 */
+        boolean storing;
 
         FileState(FileInfo info) {
             this.info = info;

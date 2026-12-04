@@ -19,7 +19,10 @@ import java.util.List;
  *
  * 路线属性：bit0 根据时间，bit2 进路线报警给驾驶员，bit3 进路线报警给平台，bit4 出路线报警给驾驶员，bit5 出路线报警给平台
  * 路段属性：bit0 行驶时间，bit1 限速，bit2 0 北纬 1 南纬，bit3 0 东经 1 西经
+ *
+ * 2019 版新增：每个拐点末尾 路段夜间最高速度 WORD（路段属性 bit1 为 1 才有）；拐点之后 名称长度 WORD | 路线名称 STRING
  * </pre>
+ * 2019 版字段按消息头的版本决定读写不读写（以标准原文为准）。
  * 和区域不同，路线的时间段在路线上，限速和行驶时间在每个路段上：同一条线路，市区路段限速 40、高速路段限速 80。
  * 删除路线 0x8607 用 {@link CircleArea.Delete}。
  */
@@ -51,9 +54,22 @@ public class Route implements Jt808Body {
         public final int tooShortSeconds;
         public final int maxSpeed;
         public final int overSpeedSeconds;
+        /**
+         * 路段夜间最高速度（2019 版），没有为 0
+         */
+        public final int nightMaxSpeed;
 
         public Point(long pointId, long segmentId, double lat, double lng, int width, int segAttr,
                      int tooLongSeconds, int tooShortSeconds, int maxSpeed, int overSpeedSeconds) {
+            this(pointId, segmentId, lat, lng, width, segAttr, tooLongSeconds, tooShortSeconds, maxSpeed, overSpeedSeconds, 0);
+        }
+
+        /**
+         * 带 2019 版的路段夜间最高速度。发给 2013 版终端时不编码
+         */
+        public Point(long pointId, long segmentId, double lat, double lng, int width, int segAttr,
+                     int tooLongSeconds, int tooShortSeconds, int maxSpeed, int overSpeedSeconds, int nightMaxSpeed) {
+            this.nightMaxSpeed = nightMaxSpeed;
             this.pointId = pointId;
             this.segmentId = segmentId;
             this.lat = lat;
@@ -87,8 +103,17 @@ public class Route implements Jt808Body {
     private final LocalDateTime start;
     private final LocalDateTime end;
     private final List<Point> points;
+    private final String name;
 
     public Route(long id, int attr, LocalDateTime start, LocalDateTime end, List<Point> points) {
+        this(id, attr, start, end, points, null);
+    }
+
+    /**
+     * 带 2019 版的路线名称。发给 2013 版终端时不编码
+     */
+    public Route(long id, int attr, LocalDateTime start, LocalDateTime end, List<Point> points, String name) {
+        this.name = name;
         if (points.size() < 2) {
             throw new IllegalArgumentException("路线至少 2 个拐点");
         }
@@ -109,6 +134,7 @@ public class Route implements Jt808Body {
             end = BcdUtils.readBcdTime(b);
         }
         int n = b.readUnsignedShort();
+        boolean v2019 = AreaFields2019.applies(h);
         List<Point> points = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
             long pointId = b.readUnsignedInt();
@@ -129,11 +155,16 @@ public class Route implements Jt808Body {
                 maxSpeed = b.readUnsignedShort();
                 duration = b.readUnsignedByte();
             }
+            int nightMaxSpeed = 0;
+            if (v2019 && (segAttr & SEG_SPEED_LIMIT) != 0) {
+                nightMaxSpeed = b.readUnsignedShort();
+            }
             // 南纬、西经标志在路段属性里，不在路线属性里
             points.add(new Point(pointId, segId, (segAttr & SEG_SOUTH) != 0 ? -lat : lat,
-                    (segAttr & SEG_WEST) != 0 ? -lng : lng, width, segAttr, tooLong, tooShort, maxSpeed, duration));
+                    (segAttr & SEG_WEST) != 0 ? -lng : lng, width, segAttr, tooLong, tooShort, maxSpeed, duration, nightMaxSpeed));
         }
-        return new Route(id, attr, start, end, points);
+        String name = v2019 ? AreaFields2019.readName(b) : null;
+        return new Route(id, attr, start, end, points, name);
     }
 
     @Override
@@ -145,6 +176,7 @@ public class Route implements Jt808Body {
             BcdUtils.writeBcdTime(out, end);
         }
         out.writeShort(points.size());
+        boolean v2019 = AreaFields2019.applies(h);
         for (Point p : points) {
             out.writeInt((int) p.pointId);
             out.writeInt((int) p.segmentId);
@@ -159,7 +191,13 @@ public class Route implements Jt808Body {
             if (p.hasSpeedLimit()) {
                 out.writeShort(p.maxSpeed);
                 out.writeByte(p.overSpeedSeconds);
+                if (v2019) {
+                    out.writeShort(p.nightMaxSpeed);
+                }
             }
+        }
+        if (v2019) {
+            AreaFields2019.writeName(out, name);
         }
     }
 
@@ -203,8 +241,15 @@ public class Route implements Jt808Body {
         return Collections.unmodifiableList(points);
     }
 
+    /**
+     * 路线名称（2019 版），没有返回 null
+     */
+    public String getName() {
+        return name;
+    }
+
     @Override
     public String toString() {
-        return "Route{id=" + id + ", attr=" + attr + ", points=" + points + '}';
+        return "Route{id=" + id + (name != null ? ", name=" + name : "") + ", attr=" + attr + ", points=" + points + '}';
     }
 }

@@ -2,6 +2,7 @@ package io.github.xiaowuiot.protocol.jt809.body;
 
 import io.github.xiaowuiot.protocol.codec.util.ByteBufUtils;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 
 import java.time.LocalDateTime;
 
@@ -18,6 +19,18 @@ public class ExgMsg extends VehicleMsg {
     public static final int REAL_LOCATION = 0x1202;
     public static final int HISTORY_LOCATION = 0x1203;
 
+    // 从链路动态信息交换 0x9200 的子业务（上级平台 → 下级平台），数据体以标准原文为准
+    /** 交换车辆定位信息：GNSS_DATA */
+    public static final int DOWN_CAR_LOCATION = 0x9202;
+    /** 车辆定位信息交换补发：个数 BYTE | GNSS_DATA × 个数 */
+    public static final int DOWN_HISTORY_LOCATION = 0x9203;
+    /** 交换车辆静态信息：和 0x1601 一样的"键:=值;"文本 */
+    public static final int DOWN_CAR_INFO = 0x9204;
+    /** 启动车辆定位信息交换请求：原因 BYTE（不解析，保留原始字节） */
+    public static final int DOWN_RETURN_STARTUP = 0x9205;
+    /** 结束车辆定位信息交换请求：原因 BYTE（不解析，保留原始字节） */
+    public static final int DOWN_RETURN_END = 0x9206;
+
     public ExgMsg(String plate, int plateColor, int subType, Object data) {
         super(plate, plateColor, subType, data);
     }
@@ -27,6 +40,35 @@ public class ExgMsg extends VehicleMsg {
         int color = b.readUnsignedByte();
         int sub = b.readUnsignedShort();
         return new ExgMsg(plate, color, sub, decodeData(sub, b));
+    }
+
+    /**
+     * 解析从链路动态信息交换 0x9200：信封和 0x1200 一样，另外解析 0x9202 定位、0x9203 补发、0x9204 静态信息这几个子业务，
+     * 其他子业务保留原始字节。
+     * <p>
+     * 这几个子业务没有放进 {@link VehicleMsg} 的公共登记表：已有的使用方按"0x9200 的子业务是原始字节"自己解析，改了会影响它们
+     */
+    public static ExgMsg decodeDown(ByteBuf b) {
+        String plate = ByteBufUtils.readString(b, 21, ByteBufUtils.GBK);
+        int color = b.readUnsignedByte();
+        int sub = b.readUnsignedShort();
+        int len = (int) b.readUnsignedInt();
+        ByteBuf d = b.readSlice(len);
+        Object data;
+        switch (sub) {
+            case DOWN_CAR_LOCATION:
+                data = GnssData.decode(d);
+                break;
+            case DOWN_HISTORY_LOCATION:
+                data = VehicleBodies.HistoryLocations.decode(d);
+                break;
+            case DOWN_CAR_INFO:
+                data = VehicleBodies.StaticInfo.decode(d);
+                break;
+            default:
+                data = ByteBufUtil.getBytes(d);
+        }
+        return new ExgMsg(plate, color, sub, data);
     }
 
     /**
