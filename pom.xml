@@ -25,6 +25,10 @@
         <module>protocol-jt1078</module>
         <module>protocol-hj212</module>
         <module>protocol-slp</module>
+        <module>protocol-adas</module>
+        <module>protocol-jt809</module>
+        <module>protocol-gb19056</module>
+        <module>protocol-gb32960</module>
     </modules>
 
     <properties>
