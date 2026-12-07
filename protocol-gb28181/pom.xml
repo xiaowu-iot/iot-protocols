@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>io.github.xiaowuiot</groupId>
+        <artifactId>iot-protocols</artifactId>
+        <version>0.1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>protocol-gb28181</artifactId>
+    <name>protocol-gb28181</name>
+    <description>GB/T 28181 视频监控联网信令（2016 / 2022）：SIP 编解码与事务、摘要认证、MANSCDP、SDP、平台端 SIP 服务。只做信令，不含媒体</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>io.github.xiaowuiot</groupId>
+            <artifactId>protocol-core</artifactId>
+        </dependency>
+    </dependencies>
+</project>

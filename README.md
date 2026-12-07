@@ -11,6 +11,7 @@
 | `protocol-jt809` | JT/T 809-2011 / 2019 | 主从双链路、登录和链路保持、数据体加密、断线缓存补报、车辆注册和定位、报警、查岗督办、拍照；上级平台端 |
 | `protocol-gb19056` | GB/T 19056 | 行驶记录仪采集命令、数据块解析（经 808 的 0x8700 / 0x0700 传输） |
 | `protocol-gb32960` | GB/T 32960、HJ 1239 | 新能源车、重型车排放：帧编解码、登入登出心跳校时、实时和补发数据解析，接入服务 `Gb32960Server` |
+| `protocol-gb28181` | GB/T 28181-2016 / 2022 | 视频监控联网信令（不含媒体）：SIP 编解码（UDP / TCP）与事务、摘要认证（MD5 / SHA-256）、MANSCDP（心跳、目录分包汇总、设备信息、设备状态、云台 PTZCmd、移动位置订阅与通知）、SDP、平台端 SIP 服务 `Gb28181SipServer`；不用 JAIN-SIP，零额外依赖 |
 | `protocol-hj212` | HJ 212-2005 / 2017 / 2025 | 实时和历史数据、反控命令、CRC；2025 版 Flag 识别、SM4 解密、心跳 |
 | `protocol-slp` | SLP（示例） | 一个虚构的智能储物柜私有协议，演示怎样从零设计私有二进制协议，见 [PROTOCOL.md](protocol-slp/PROTOCOL.md) |
 
@@ -551,8 +552,65 @@ Gb32960Server hj = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1239)
 登入后才有会话（按 VIN）；登入、登出、心跳、校时在监听器返回的 future 成功后应答，失败不回、等终端重发。
 编码：`GbFrameEncoder`，数据单元 `Gb32960.Login` / `Logout` / `heartbeat()` / `TimeSync`、`Hj1239.Login`。
 
+### 7. GB/T 28181 视频监控联网（信令）
 
-### 7. GB/T 19056 行驶记录仪（经 808 传输）
+只做信令，媒体（设备按 RTP 推的 PS 流）交给流媒体服务器（比如 ZLMediaKit）：平台用 `invite` 告诉设备推到哪。SIP 是 Netty 上的文本编解码，不用 JAIN-SIP。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as 国标设备
+    participant P as Gb28181SipServer
+    participant Z as 流媒体服务器
+
+    D->>P: REGISTER
+    P-->>D: 401（WWW-Authenticate：Digest realm=SIP 域, nonce, algorithm=MD5 / SHA-256）
+    D->>P: REGISTER + Authorization
+    P-->>D: 200 OK（Date 头给设备校时）
+    loop 心跳周期
+        D->>P: MESSAGE Keepalive
+        P-->>D: 200 OK
+    end
+    P->>D: MESSAGE Query Catalog
+    D->>P: MESSAGE Response Catalog（分包，每包带 SumNum）
+    Note over P: 按 SN 汇总，收齐 SumNum 条完成
+    P->>D: SUBSCRIBE MobilePosition（Event: presence，到期前自动续订）
+    D->>P: NOTIFY MobilePosition
+    P->>D: INVITE（SDP：收流地址、端口、y=SSRC）
+    D-->>P: 200 OK（SDP）
+    P->>D: ACK
+    D->>Z: RTP(PS)
+    P->>D: MESSAGE DeviceControl（PTZCmd）
+    P->>D: BYE
+```
+
+```java
+Gb28181SipServer server = Gb28181SipServer.builder()
+        .serverId("34020000002000000001").domain("3402000000").host("平台对设备可达的地址").port(5060)
+        // 查设备密码（可以查库，异步返回）；Credential.reject(...) 拒绝
+        .authenticator((deviceId, register, remote) -> CompletableFuture.completedFuture(Credential.password("12345678", "MD5")))
+        .listener(new Gb28181Listener() {
+            public void onRegistered(SipDevice device, boolean first) { ... }
+            public void onCatalog(SipDevice device, Catalog catalog) { ... }
+            public void onMobilePosition(SipDevice device, MobilePosition position) { ... }
+        })
+        .tap((inbound, deviceId, transport, remote, message, wire) -> 原始报文记录)
+        .build();
+server.start();
+server.invite(deviceId, channelId, new InviteRequest(mediaIp, mediaPort, ssrc, MediaTransport.UDP))
+        .thenAccept(session -> ...);              // 挂断：server.bye(session.callId())
+server.ptz(deviceId, channelId, PtzCmd.move(-1, 1, 0, 128, 0));   // 左上；松开发 PtzCmd.stop()
+```
+
+- **传输**：UDP 和 TCP 监听同一个端口，设备用哪种注册，平台就用哪种给它发；UDP 设备按注册时的来源地址发（穿 NAT），TCP 按 Content-Length 拆包。
+- **事务**：平台发的请求按 Via 的 branch 匹配应答，UDP 上按 RFC 3261 重传；设备重发的请求（branch 不变）回上次的应答、不重复处理。
+- **注册**：摘要认证 MD5 和 SHA-256 都支持，按设备在 Authorization 里声明的算法校验；Expires 为 0 是注销；心跳超时（默认 180 秒）、注册到期、TCP 断开判定离线。
+- **MANSCDP**：XML 按声明的字符集解码（GB2312 / GBK 按 GB18030），声明 GB2312 实际发 UTF-8 的也能认；禁用 DTD 防 XXE；没转义的 `&` 自动修正；目录项的全部字段平铺保留。
+- **PTZCmd**：8 字节指令（A5H、校验、地址、指令码、速度），方向、变倍、聚焦、光圈、停止、预置位。
+- **SDP**：点播 SDP 生成（UDP / TCP 被动 / TCP 主动、y= 行 SSRC），设备应答解析；`SsrcAllocator` 按 SIP 域分配 10 位 SSRC。
+
+
+### 8. GB/T 19056 行驶记录仪（经 808 传输）
 
 ```mermaid
 sequenceDiagram
@@ -571,7 +629,7 @@ sequenceDiagram
 ```
 
 
-### 8. HJ 212 污染物在线监测
+### 9. HJ 212 污染物在线监测
 
 ```mermaid
 sequenceDiagram
@@ -605,7 +663,7 @@ sequenceDiagram
 - 2025 版加密：数据命令（2000~2999）、1014 更新密钥、3020 的 CP 用 SM4 加密，长度和 CRC 按明文算。
 - 校时：现场机发 1013 请求校时，平台回 9013 后下发 1012，重发 1012 时换成当前时间。
 
-### 9. SLP 智能储物柜 + 固件升级
+### 10. SLP 智能储物柜 + 固件升级
 
 ```mermaid
 sequenceDiagram
@@ -640,7 +698,7 @@ sequenceDiagram
 
 帧格式：`AA 55 | 版本 | 命令 | 流水号 | 设备 ID 8 | 长度 | 数据 | CRC16`，详见 [PROTOCOL.md](protocol-slp/PROTOCOL.md)。升级分片从 `SlpServer.ChunkProvider` 取，接自己的固件仓库实现这个接口就行。
 
-### 10. 报文解析器（协议中心）
+### 11. 报文解析器（协议中心）
 
 每个协议模块都有一个 `ProtocolInspector`，在 `META-INF/services` 登记。平台的"协议中心"用它解析和构造报文。
 
