@@ -118,6 +118,46 @@ public final class DigestAuth {
                 + "\",response=\"" + resp + "\",algorithm=" + (algorithm == null ? MD5 : algorithm);
     }
 
+    /**
+     * 按收到的挑战（401 的 WWW-Authenticate，{@link #parse} 的结果）构造 Authorization 头，下级平台向上级注册时用：
+     * 算法按挑战里的 algorithm（没写按 MD5）；挑战带 qop 且含 auth 时用 qop=auth（随机 cnonce，nc 为 00000001）；
+     * 挑战里有 opaque 原样带回。
+     *
+     * @param username 注册用户名（28181 里是本平台的 20 位编码）
+     * @param uri      REGISTER 的请求地址
+     */
+    public static String authorization(Map<String, String> challenge, String username, String password,
+                                       String method, String uri) {
+        String realm = challenge.containsKey("realm") ? challenge.get("realm") : "";
+        String nonce = challenge.containsKey("nonce") ? challenge.get("nonce") : "";
+        String algorithm = challenge.containsKey("algorithm") ? challenge.get("algorithm") : MD5;
+        String qop = null;
+        String offered = challenge.get("qop");
+        if (offered != null) {
+            for (String q : offered.split(",")) {
+                if (q.trim().equalsIgnoreCase("auth")) {
+                    qop = "auth";
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder("Digest username=\"").append(username).append("\",realm=\"")
+                .append(realm).append("\",nonce=\"").append(nonce).append("\",uri=\"").append(uri).append('"');
+        if (qop != null) {
+            String cnonce = SipIds.hex(8);
+            String nc = "00000001";
+            String resp = response(algorithm, username, realm, password, nonce, method, uri, qop, nc, cnonce);
+            sb.append(",response=\"").append(resp).append("\",algorithm=").append(algorithm)
+                    .append(",qop=").append(qop).append(",nc=").append(nc).append(",cnonce=\"").append(cnonce).append('"');
+        } else {
+            String resp = response(algorithm, username, realm, password, nonce, method, uri, null, null, null);
+            sb.append(",response=\"").append(resp).append("\",algorithm=").append(algorithm);
+        }
+        if (challenge.containsKey("opaque")) {
+            sb.append(",opaque=\"").append(challenge.get("opaque")).append('"');
+        }
+        return sb.toString();
+    }
+
     static String hash(String algorithm, String text) {
         String jca;
         if (algorithm.equalsIgnoreCase(MD5)) {

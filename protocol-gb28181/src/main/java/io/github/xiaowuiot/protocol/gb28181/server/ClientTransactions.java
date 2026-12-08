@@ -23,8 +23,10 @@ import java.util.function.Consumer;
  *   <li>超时没收到最终应答，future 以 {@link Gb28181Exception.Kind#TIMEOUT} 失败。</li>
  * </ul>
  * 临时应答（1xx）只用来停止 INVITE 的重传，最终应答完成 future。
+ * <p>
+ * 平台端 {@link Gb28181SipServer} 和下级平台端（级联）共用。
  */
-final class ClientTransactions {
+public final class ClientTransactions {
 
     private static final long T1 = 500;
     private static final long T2 = 4000;
@@ -49,7 +51,7 @@ final class ClientTransactions {
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
     private final ScheduledExecutorService timer;
 
-    ClientTransactions(ScheduledExecutorService timer) {
+    public ClientTransactions(ScheduledExecutorService timer) {
         this.timer = timer;
     }
 
@@ -58,7 +60,7 @@ final class ClientTransactions {
      *
      * @param sender 真正写到网络上（重传也调它）
      */
-    CompletableFuture<SipResponse> send(SipRequest request, Transport transport, long timeoutMs,
+    public CompletableFuture<SipResponse> send(SipRequest request, Transport transport, long timeoutMs,
                                         Consumer<SipRequest> sender) {
         String key = key(request.topVia().branch(), request.method());
         Pending p = new Pending(request, transport, sender);
@@ -106,7 +108,7 @@ final class ClientTransactions {
     /**
      * 收到应答：匹配到事务返回 true。
      */
-    boolean onResponse(SipResponse response) {
+    public boolean onResponse(SipResponse response) {
         Via via = response.topVia();
         CSeq cseq = response.cseq();
         if (via == null || via.branch() == null || cseq == null) {
@@ -128,12 +130,12 @@ final class ClientTransactions {
         return true;
     }
 
-    int size() {
+    public int size() {
         return pending.size();
     }
 
     /** 停服：所有在等的请求失败 */
-    void failAll() {
+    public void failAll() {
         for (Map.Entry<String, Pending> e : new ArrayList<>(pending.entrySet())) {
             if (pending.remove(e.getKey(), e.getValue())) {
                 cancelTimers(e.getValue());

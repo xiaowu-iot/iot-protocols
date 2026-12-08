@@ -78,6 +78,42 @@ public final class Sdp {
         return new Sdp(l);
     }
 
+    /**
+     * 发流一方（设备、下级平台）回给点播方的 SDP（INVITE 的 200 OK 正文）：只有一路 PS 视频，a=sendonly。
+     * TCP 时 a=setup 和点播方相反：点播方 passive（它监听）这边写 active（这边去连），反之亦然。
+     *
+     * @param owner     o= 行里的用户名，填通道编码
+     * @param ip        发流地址（流媒体服务器的地址）
+     * @param port      发流端口（TCP 由点播方来连时是这边监听的端口）
+     * @param ssrc      SSRC，写在 y= 行，为空时不写
+     * @param transport 点播方 SDP 里的传输方式（{@link #transport()}，站在点播方看）
+     */
+    public static Sdp answer(String sessionName, String owner, String ip, int port, String ssrc,
+                             MediaTransport transport) {
+        List<String> l = new ArrayList<>();
+        String family = ip.contains(":") ? "IP6" : "IP4";
+        l.add("v=0");
+        l.add("o=" + owner + " 0 0 IN " + family + " " + ip);
+        l.add("s=" + (sessionName == null || sessionName.isEmpty() ? "Play" : sessionName));
+        l.add("c=IN " + family + " " + ip);
+        l.add("t=0 0");
+        l.add("m=video " + port + (transport.tcp() ? " TCP/RTP/AVP 96" : " RTP/AVP 96"));
+        l.add("a=sendonly");
+        l.add("a=rtpmap:96 PS/90000");
+        if (transport == MediaTransport.TCP_PASSIVE) {
+            l.add("a=setup:active");
+            l.add("a=connection:new");
+        } else if (transport == MediaTransport.TCP_ACTIVE) {
+            l.add("a=setup:passive");
+            l.add("a=connection:new");
+        }
+        if (ssrc != null && !ssrc.isEmpty()) {
+            l.add("y=" + ssrc);
+        }
+        l.add("f=");
+        return new Sdp(l);
+    }
+
     /** 第一个以 type= 开头的行的值，没有返回 null */
     public String value(char type) {
         String prefix = type + "=";

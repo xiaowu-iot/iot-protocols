@@ -58,4 +58,23 @@ class SdpTest {
         a.release(first);
         assertEquals(101, a.inUse());
     }
+
+    @Test
+    void answerForUdpAndTcp() {
+        Sdp udp = Sdp.parse(Sdp.answer("Play", "34020000001310000001", "10.0.0.5", 30000, "0100000001",
+                MediaTransport.UDP).encode());
+        assertEquals("10.0.0.5", udp.connectionAddress());
+        assertEquals(30000, udp.mediaPort());
+        assertEquals(MediaTransport.UDP, udp.transport());
+        assertEquals("0100000001", udp.ssrc());
+        assertEquals("", udp.attribute("sendonly"));
+        assertEquals("PS/90000", udp.attribute("rtpmap").substring(3));
+
+        // 点播方被动监听 → 这边主动去连；点播方主动来连 → 这边被动监听
+        Sdp active = Sdp.answer("Play", "c", "10.0.0.5", 30000, null, MediaTransport.TCP_PASSIVE);
+        assertEquals(MediaTransport.TCP_ACTIVE, active.transport());
+        assertEquals(null, active.ssrc());
+        Sdp passive = Sdp.answer("Play", "c", "10.0.0.5", 30000, "1", MediaTransport.TCP_ACTIVE);
+        assertEquals(MediaTransport.TCP_PASSIVE, passive.transport());
+    }
 }

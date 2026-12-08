@@ -63,6 +63,26 @@ class DigestAuthTest {
     }
 
     @Test
+    void clientAuthorizationFollowsChallenge() {
+        Map<String, String> plain = DigestAuth.parse(DigestAuth.challenge("3401000000", "n1", "SHA-256", null, false));
+        Map<String, String> a = DigestAuth.parse(DigestAuth.authorization(plain, "34020000002000000001", "pw",
+                "REGISTER", "sip:34010000002000000001@3401000000"));
+        assertEquals("SHA-256", a.get("algorithm"));
+        assertFalse(a.containsKey("qop"));
+        assertTrue(DigestAuth.verify("REGISTER", a, "pw"));
+
+        Map<String, String> qop = DigestAuth.parse(
+                "Digest realm=\"3401000000\",nonce=\"n2\",qop=\"auth,auth-int\",opaque=\"op\"");
+        Map<String, String> b = DigestAuth.parse(DigestAuth.authorization(qop, "u", "pw", "REGISTER", "sip:x"));
+        assertEquals("MD5", b.get("algorithm"));
+        assertEquals("auth", b.get("qop"));
+        assertEquals("00000001", b.get("nc"));
+        assertEquals("op", b.get("opaque"));
+        assertTrue(DigestAuth.verify("REGISTER", b, "pw"));
+        assertFalse(DigestAuth.verify("REGISTER", b, "other"));
+    }
+
+    @Test
     void challengeFormat() {
         assertEquals("Digest realm=\"3402000000\",nonce=\"abc\",algorithm=SHA-256",
                 DigestAuth.challenge("3402000000", "abc", "SHA-256", null, false));
