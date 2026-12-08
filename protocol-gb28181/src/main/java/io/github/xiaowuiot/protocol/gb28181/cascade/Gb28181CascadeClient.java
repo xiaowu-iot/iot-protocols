@@ -17,6 +17,7 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.DatagramPacket;
@@ -132,6 +133,8 @@ public class Gb28181CascadeClient {
             Bootstrap b = new Bootstrap().group(group).channel(NioDatagramChannel.class)
                     .option(ChannelOption.SO_RCVBUF, 1024 * 1024)
                     .option(ChannelOption.SO_SNDBUF, 1024 * 1024)
+                    // Netty 的 UDP 默认每包只读 2048 字节，上级发来的长报文会被截掉
+                    .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(SipCodec.MAX_MESSAGE))
                     .handler(new UdpHandler());
             io.netty.channel.ChannelFuture f = bindAddress == null || bindAddress.isEmpty() ? b.bind(configuredPort)
                     : b.bind(bindAddress, configuredPort);

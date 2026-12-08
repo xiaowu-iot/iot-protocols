@@ -35,6 +35,7 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollDatagramChannel;
@@ -224,6 +225,8 @@ public class Gb28181SipServer {
                 .channel(epoll ? EpollDatagramChannel.class : NioDatagramChannel.class)
                 .option(ChannelOption.SO_RCVBUF, 1024 * 1024)
                 .option(ChannelOption.SO_SNDBUF, 1024 * 1024)
+                // Netty 的 UDP 默认每包只读 2048 字节，目录分包、带中文的 MANSCDP 常超过它，后半截会被截掉
+                .option(ChannelOption.RCVBUF_ALLOCATOR, new FixedRecvByteBufAllocator(SipCodec.MAX_MESSAGE))
                 .handler(new UdpHandler());
         io.netty.channel.ChannelFuture f = bindAddress == null || bindAddress.isEmpty() ? b.bind(bindPort)
                 : b.bind(bindAddress, bindPort);

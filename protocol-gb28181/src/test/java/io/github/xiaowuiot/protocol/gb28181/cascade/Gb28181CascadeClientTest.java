@@ -352,6 +352,24 @@ class Gb28181CascadeClientTest {
         waitUntil(() -> client.status("u1").subscriptions() == 0);
     }
 
+    @Test
+    void largeCatalogPacketsOverUdp() throws Exception {
+        startUpper(null);
+        startClient(5);
+        // 每包 20 条、带中文名和一串字段，一个 UDP 包远超 2048 字节
+        for (int i = 1; i <= 30; i++) {
+            catalog.add(CatalogEntry.of(String.format("340200000013100%05d", i), "粤B1234" + i + " 渣土车车队前方摄像头通道" + i)
+                    .field("Manufacturer", "vehicle-hub").field("Model", "JT/T 1078").field("Owner", "Owner")
+                    .field("CivilCode", "340200").field("Address", "广东省深圳市南山区科技园测试地址" + i)
+                    .field("Parental", 0).field("ParentID", LOCAL).field("Status", "ON").info("PTZType", 3));
+        }
+        client.put(upstream(Transport.UDP).catalogPerPacket(20).build());
+        await(upperEvents, "registered");
+        Catalog c = upper.queryCatalog(LOCAL).get(10, TimeUnit.SECONDS);
+        assertEquals(30, c.items.size());
+        assertTrue(c.items.get(29).name.endsWith("通道30"), c.items.get(29).name);
+    }
+
     // ---------------- 工具 ----------------
 
     private static String await(BlockingQueue<String> q, String prefix) throws InterruptedException {
