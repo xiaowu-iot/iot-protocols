@@ -4,6 +4,8 @@ import io.github.xiaowuiot.protocol.codec.frame.AsciiLengthFrameDecoder;
 import io.github.xiaowuiot.protocol.codec.stats.CodecStats;
 import io.github.xiaowuiot.protocol.codec.util.Checksums;
 import io.github.xiaowuiot.protocol.codec.util.HexUtils;
+import io.github.xiaowuiot.protocol.codec.util.RateLimitedLog;
+import io.github.xiaowuiot.protocol.hj212.Hj212Anomaly;
 import io.github.xiaowuiot.protocol.hj212.Hj212Crypto;
 import io.github.xiaowuiot.protocol.hj212.Hj212Format;
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
@@ -60,9 +62,27 @@ public final class Hj212Codecs {
      * @param keys 按 MN 查 2025 版的通信密钥，用来解密加密报文；null 表示不支持加密报文
      */
     public static void addTo(ChannelPipeline pipeline, KeyLookup keys) {
+        addTo(pipeline, keys, OversizePolicy.WARN);
+    }
+
+    /**
+     * @param oversize 发出的数据段超过标准上限（1024 字节、CP 950 字节）时怎么办
+     */
+    public static void addTo(ChannelPipeline pipeline, KeyLookup keys, OversizePolicy oversize) {
         pipeline.addLast("hj212FrameDecoder", new AsciiLengthFrameDecoder("##", 4, 4, "\r\n", MAX_DATA_LENGTH))
                 .addLast("hj212Decoder", keys == null ? DECODER : new Decoder(keys))
-                .addLast("hj212Encoder", ENCODER);
+                .addLast("hj212Encoder", oversize == OversizePolicy.WARN ? ENCODER : new Encoder(oversize));
+    }
+
+    /**
+     * 发出的数据段超过标准上限（表 2 数据段 1024 字节、表 3 CP 950 字节）时的处理。
+     * 接收一直容忍到 9999 字节（长度字段 4 位），只在包上记 {@code OVERSIZE_DATA} / {@code OVERSIZE_CP}
+     */
+    public enum OversizePolicy {
+        /** 照发，打日志、计数 hj212.oversize（默认） */
+        WARN,
+        /** 不发，写出的 future 以异常结束。转发到上级平台前应先用 Hj212Split 分包 */
+        REJECT
     }
 
     /**
@@ -95,8 +115,9 @@ public final class Hj212Codecs {
             int start = frame.readerIndex();
             int dataLength = frame.readableBytes() - HEADER_LENGTH - TRAILER_LENGTH;
             int expected;
+            String crcText = frame.toString(start + HEADER_LENGTH + dataLength, 4, StandardCharsets.US_ASCII);
             try {
-                expected = Integer.parseInt(frame.toString(start + HEADER_LENGTH + dataLength, 4, StandardCharsets.US_ASCII), 16);
+                expected = Integer.parseInt(crcText, 16);
             } catch (NumberFormatException e) {
                 drop(ctx, frame, "CRC 不是十六进制");
                 return;
@@ -117,6 +138,9 @@ public final class Hj212Codecs {
             }
             try {
                 Hj212Packet p = Hj212Format.parse(new String(data, StandardCharsets.UTF_8));
+                if (!crcText.equals(crcText.toUpperCase())) {
+                    p.addAnomaly(new Hj212Anomaly(Hj212Anomaly.Type.LOWERCASE_CRC, -1, crcText));
+                }
                 out.add(encrypted ? p.markEncrypted(usedKey) : p);
             } catch (IllegalArgumentException e) {
                 drop(ctx, frame, e.getMessage());
@@ -182,9 +206,30 @@ public final class Hj212Codecs {
     @ChannelHandler.Sharable
     public static class Encoder extends MessageToByteEncoder<Hj212Packet> {
 
+        private final OversizePolicy oversize;
+
+        public Encoder() {
+            this(OversizePolicy.WARN);
+        }
+
+        public Encoder(OversizePolicy oversize) {
+            this.oversize = oversize;
+        }
+
         @Override
         protected void encode(ChannelHandlerContext ctx, Hj212Packet msg, ByteBuf out) {
-            out.writeBytes(Hj212Format.frameBytes(Hj212Format.format(msg), msg.getCipherKey()));
+            String data = Hj212Format.format(msg);
+            if (Hj212Format.exceedsStandard(data)) {
+                if (oversize == OversizePolicy.REJECT) {
+                    throw new IllegalArgumentException("数据段超过标准上限（1024 字节 / CP 950 字节），需要分包：" + msg);
+                }
+                CodecStats.increment("hj212.oversize");
+                OVERSIZE_LOG.warn("发出的数据段超过标准上限（1024 字节 / CP 950 字节）",
+                        ctx.channel() + " " + msg.getMn() + " " + msg.getCn(), null);
+            }
+            out.writeBytes(Hj212Format.frameBytes(data, msg.getCipherKey()));
         }
     }
+
+    private static final RateLimitedLog OVERSIZE_LOG = new RateLimitedLog(log, 5000);
 }

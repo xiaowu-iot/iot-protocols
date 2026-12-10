@@ -47,7 +47,7 @@ public class Hj212Server {
         handler.setLockIdentity(b.lockIdentity);
         this.server = new TcpServer("212 接入服务", PROTOCOL, b.port, b.idleSeconds, b.workerThreads,
                 pipeline -> {
-                    Hj212Codecs.addTo(pipeline, b.keys);
+                    Hj212Codecs.addTo(pipeline, b.keys, b.oversize);
                     pipeline.addLast("handler", handler);
                 },
                 () -> sessions.closeAll(PROTOCOL));
@@ -278,6 +278,7 @@ public class Hj212Server {
         private boolean autoTimeSync = true;
         private Hj212Codecs.KeyLookup keys;
         private boolean lockIdentity = true;
+        private Hj212Codecs.OversizePolicy oversize = Hj212Codecs.OversizePolicy.WARN;
 
         public Builder port(int port) {
             this.port = port;
@@ -333,6 +334,14 @@ public class Hj212Server {
          */
         public Builder lockIdentity(boolean on) {
             this.lockIdentity = on;
+            return this;
+        }
+
+        /**
+         * 平台发出的数据段超过标准上限（1024 字节 / CP 950 字节）时：WARN（默认）照发并记日志，REJECT 不发
+         */
+        public Builder oversizePolicy(Hj212Codecs.OversizePolicy policy) {
+            this.oversize = policy;
             return this;
         }
 

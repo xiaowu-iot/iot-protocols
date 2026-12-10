@@ -32,4 +32,22 @@ class Appendix2025MessageTest {
     void parse(Row r) {
         AppendixMessageChecks.parsesWithHeader(r);
     }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rows")
+    void anomalies(Row r) {
+        AppendixMessageChecks.anomaliesMatch(r);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rows")
+    void orderedFormat(Row r) {
+        AppendixMessageChecks.orderedRoundTrip(r);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rows")
+    void strict(Row r) {
+        AppendixMessageChecks.strictMode(r);
+    }
 }
