@@ -245,7 +245,15 @@ public class Hj212CommandSender {
      * 下发命令，ST、QN、Flag 是否要求应答、执行超时、加密方式都可以指定
      */
     public CompletableFuture<Result> send(Hj212Request req) {
-        Session session = sessions.get(req.mn());
+        Session session;
+        if (req.channel() != null) {
+            session = SessionManager.get(req.channel());
+            if (session == null || !session.isActive() || !session.getDeviceId().equals(req.mn())) {
+                return failed(new IllegalStateException("设备 " + req.mn() + " 不在指定的连接上，或者连接已断开"));
+            }
+        } else {
+            session = sessions.get(req.mn());
+        }
         if (session == null || !session.isActive()) {
             return failed(new IllegalStateException("设备 " + req.mn() + " 不在线"));
         }
@@ -265,6 +273,11 @@ public class Hj212CommandSender {
      */
     CompletableFuture<Result> dispatch(Hj212Packet p, Channel channel, Hj212Request req) {
         String mn = p.getMn();
+        String newSk = p.getParam("NewSK");
+        if (Hj212Commands.SECRET_KEY.equals(p.getCn()) && newSk != null && !isValidKey(newSk)) {
+            // 表 5：NewSK 是 C16（0~9、a~z、A~Z）。格式不对的密钥现场机设不上，平台这边换上了反而解不开数据
+            return failed(new IllegalArgumentException("NewSK 要 16 位 0~9、a~z、A~Z"));
+        }
         boolean encrypt;
         switch (req.encryption()) {
             case NEVER:
@@ -578,10 +591,31 @@ public class Hj212CommandSender {
         if (a == null) {
             return failed(new IllegalStateException("硬件序号 " + hardwareSn + " 不在待激活表里，或者连接已断开"));
         }
+        return activate(a, newMn);
+    }
+
+    /**
+     * 给指定的那条待激活记录（{@link #pendingActivations()} 里取的）分配入网编码。
+     * 同一个硬件序号可能出现在几条连接上（有一条是冒充的），业务层核对过远端地址后用这个方法，
+     * 保证下发 1002 的就是核对过的那条连接
+     *
+     * @param activation 待激活记录
+     * @param newMn      分配的入网编码
+     */
+    public CompletableFuture<Result> activate(Hj212Activation activation, String newMn) {
+        // 同一条连接重发的 1001 会换成新记录，按连接 + 硬件序号取表里现在的那条
+        Hj212Activation a = activation == null ? null
+                : activations.get(activationKey(activation.channel(), activation.hardwareSn()));
+        if (a == null || !a.isConnected()) {
+            return failed(new IllegalStateException("这条记录不在待激活表里，或者连接已断开"));
+        }
+        String hardwareSn = a.hardwareSn();
+        if (hardwareSn == null) {
+            return failed(new IllegalStateException("1001 里没有硬件序号 i23005，不能激活"));
+        }
         if (newMn == null || newMn.isEmpty()) {
             return failed(new IllegalArgumentException("入网编码不能为空"));
         }
-        Hj212Activation activation = a;
         Channel channel = a.channel();
         Hj212Packet p = new Hj212Packet().setQn(nextQn()).setSt(a.st() != null ? a.st() : "32").setCn(Hj212Commands.SET_MN)
                 .setPw(a.pw()).setMn(newMn).setFlag(a.version() << 2 | Hj212Packet.FLAG_NEED_ACK)
@@ -593,16 +627,16 @@ public class Hj212CommandSender {
             Hj212ActivationHandler h = activationHandler;
             boolean ok = e == null && r.isSuccess();
             if (ok) {
-                activations.remove(activationKey(channel, hardwareSn), activation);
+                activations.remove(activationKey(channel, hardwareSn), a);
             }
             if (h == null) {
                 return;
             }
             try {
                 if (ok) {
-                    h.onActivated(sessions.get(newMn), activation);
+                    h.onActivated(sessions.get(newMn), a);
                 } else {
-                    h.onActivationFailed(activation, e == null ? r : null, e);
+                    h.onActivationFailed(a, e == null ? r : null, e);
                 }
             } catch (RuntimeException ex) {
                 log.warn("{} 激活回调失败", hardwareSn, ex);
@@ -647,6 +681,22 @@ public class Hj212CommandSender {
         if (f != null) {
             f.cancel(false);
         }
+    }
+
+    /**
+     * 密钥格式：16 个字符，0~9、a~z、A~Z
+     */
+    static boolean isValidKey(String key) {
+        if (key.length() != Hj212Crypto.KEY_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static CompletableFuture<Result> failed(Throwable t) {

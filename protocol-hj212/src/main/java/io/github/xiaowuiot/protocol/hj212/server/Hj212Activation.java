@@ -87,6 +87,21 @@ public final class Hj212Activation {
         return channel;
     }
 
+    /**
+     * 发 1001 的那条连接的远端地址（IP:端口），给管理员核对是哪台数采仪
+     */
+    public String remoteAddress() {
+        return String.valueOf(channel.remoteAddress());
+    }
+
+    /**
+     * 发 1001 的那条连接的标识。同一个硬件序号出现在不同连接上，说明有一条是冒充的（硬件序号不是秘密）
+     */
+    public String connectionId() {
+        // 加上对象标识：测试用的 EmbeddedChannel 都是同一个 id
+        return channel.id().asLongText() + "@" + Integer.toHexString(System.identityHashCode(channel));
+    }
+
     private String info(String code) {
         Map<String, String> f = packet.getFactors().get(code);
         return f == null ? null : f.get("Info");

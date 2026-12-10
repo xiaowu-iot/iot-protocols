@@ -180,6 +180,38 @@ class ActivationTest {
     }
 
     /**
+     * 同一个硬件序号出现在两条连接上：记录带连接标识和远端地址，按指定的那条记录激活，1002 只从那条连接发出
+     */
+    @Test
+    void activateChosenRecord() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        EmbeddedChannel second = DialogHarness.channel(h.handler);
+        h.inject(table("C.2").get(0));
+        second.writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(table("C.2").get(0).norm), StandardCharsets.UTF_8));
+        h.readData();
+        read(second);
+        assertEquals(2, h.sender.pendingActivations().size());
+        Hj212Activation chosen = h.sender.pendingActivations().stream()
+                .filter(a -> a.connectionId().endsWith("@" + Integer.toHexString(System.identityHashCode(h.ch))))
+                .findFirst().orElseThrow(AssertionError::new);
+        assertNotNull(chosen.remoteAddress());
+        assertEquals(2, h.sender.pendingActivations().stream().map(Hj212Activation::connectionId).distinct().count());
+
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(chosen, NEW_MN);
+        assertEquals(table("C.3").get(0).norm, h.readData());
+        assertNull(second.readOutbound());
+        h.inject(table("C.3").get(1));
+        h.inject(table("C.3").get(2));
+        assertTrue(f.get().isSuccess());
+        // 另一条连接上的记录还在
+        assertEquals(1, h.sender.pendingActivations().size());
+
+        // 已经激活掉的记录再用一次：不发
+        assertThrows(ExecutionException.class, () -> h.sender.activate(chosen, NEW_MN).get());
+    }
+
+    /**
      * 一条连接换着硬件序号一直发 1001：待激活表只留最近几条
      */
     @Test

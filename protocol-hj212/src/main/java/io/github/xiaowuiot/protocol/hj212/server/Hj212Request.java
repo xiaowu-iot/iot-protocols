@@ -1,5 +1,8 @@
 package io.github.xiaowuiot.protocol.hj212.server;
 
+import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
+import io.netty.channel.Channel;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -35,6 +38,7 @@ public final class Hj212Request {
     private int execTimeoutSeconds = 60;
     private Encryption encryption = Encryption.AUTO;
     private final Map<String, String> params = new LinkedHashMap<>();
+    private Channel channel;
 
     private Hj212Request(String mn, String cn) {
         this.mn = mn;
@@ -96,6 +100,20 @@ public final class Hj212Request {
         return this;
     }
 
+    /**
+     * 指定从哪条连接发出，不指定时用会话表里这台设备的连接（多连接时是最近活跃的那条）。
+     * 回应某条连接上的请求时用，比如现场机用旧密钥加密发来的换钥请求（1014），新密钥要发回那条连接。
+     * 这条连接必须已经以这个 MN 上线，否则不发
+     */
+    public Hj212Request channel(Channel channel) {
+        this.channel = channel;
+        return this;
+    }
+
+    public Channel channel() {
+        return channel;
+    }
+
     public String mn() {
         return mn;
     }
@@ -130,6 +148,6 @@ public final class Hj212Request {
 
     @Override
     public String toString() {
-        return "Hj212Request{MN=" + mn + ", CN=" + cn + (st == null ? "" : ", ST=" + st) + ", " + params + '}';
+        return "Hj212Request{MN=" + mn + ", CN=" + cn + (st == null ? "" : ", ST=" + st) + ", " + Hj212Packet.maskSecrets(params) + '}';
     }
 }

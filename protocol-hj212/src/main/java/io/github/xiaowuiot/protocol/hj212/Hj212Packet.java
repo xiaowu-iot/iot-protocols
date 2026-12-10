@@ -80,6 +80,18 @@ public class Hj212Packet {
     private final Map<String, Map<String, String>> factors = new LinkedHashMap<>();
 
     /**
+     * 打日志用：新密钥 NewSK 换成星号（6.4.3 f 不应以明文形式显示密钥），其他参数原样。没有 NewSK 时返回原 Map
+     */
+    public static Map<String, String> maskSecrets(Map<String, String> params) {
+        if (params == null || !params.containsKey("NewSK")) {
+            return params;
+        }
+        Map<String, String> masked = new LinkedHashMap<>(params);
+        masked.put("NewSK", "****************");
+        return masked;
+    }
+
+    /**
      * CP 里的全部项，按报文里的原始顺序，重复的也留着
      */
     private final List<Item> items = new ArrayList<>();
@@ -454,7 +466,7 @@ public class Hj212Packet {
     @Override
     public String toString() {
         return "Hj212Packet{CN=" + cn + ", MN=" + mn + ", QN=" + qn + ", Flag=" + flag + (refill ? ", RF=1" : "")
-                + ", params=" + params
+                + ", params=" + maskSecrets(params)
                 + ", factors=" + factors + '}';
     }
 }
