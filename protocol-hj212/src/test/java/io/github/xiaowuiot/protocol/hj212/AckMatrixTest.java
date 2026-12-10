@@ -143,6 +143,9 @@ class AckMatrixTest {
         ch.writeInbound(frame(c48.get(4).norm.replace(c48.get(4).header("QN"), qn)));
         assertTrue(f.get().isSuccess());
         assertEquals(2, received.size());
+        // 2017 版提取回来的新 QN 数据也归到请求上（以前只认 2025 版）
+        assertTrue(received.get(1).isRequested());
+        assertEquals(1, f.get().data.size());
     }
 
     @Test

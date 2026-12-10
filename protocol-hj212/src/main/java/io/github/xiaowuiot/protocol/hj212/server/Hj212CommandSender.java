@@ -2,10 +2,12 @@ package io.github.xiaowuiot.protocol.hj212.server;
 
 import io.github.xiaowuiot.protocol.codec.session.Session;
 import io.github.xiaowuiot.protocol.codec.session.SessionManager;
+import io.github.xiaowuiot.protocol.hj212.Hj212Anomaly;
 import io.github.xiaowuiot.protocol.hj212.Hj212Commands;
 import io.github.xiaowuiot.protocol.hj212.Hj212Crypto;
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
 import io.github.xiaowuiot.protocol.hj212.codec.Hj212Codecs;
+import io.netty.channel.Channel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -13,26 +15,34 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
- * 上位机（平台）向现场机下发命令。2017 版的交互流程：
+ * 上位机（平台）向现场机下发命令。交互流程：
  * <pre>
  * 上位机 ── 请求（QN=新生成，Flag 要求应答）──────▶ 现场机
  * 上位机 ◀── 9011 请求应答（QnRtn，QN 原样带回）── 现场机     1 准备执行；2~9 拒绝及原因
- * 上位机 ◀── 数据（CN 和请求一样，QN 原样带回）── 现场机     有数据返回的命令才有，可能有多条
- * 上位机 ◀── 9012 执行结果（ExeRtn）────────────── 现场机     1 成功；100 没有数据……
+ * 上位机 ◀── 数据（CN 和请求一样）────────────────── 现场机     有数据返回的命令才有，可能有多条
+ * 上位机 ◀── 9012 执行结果（ExeRtn，QN 原样带回）── 现场机     1 成功；100 没有数据……
  * </pre>
- * 所有回复都用请求的 QN 匹配。超时时间内没收到 9011 就重发（同一个 QN），重发次数用完才算失败：
- * 超时时间和重发次数就是 1000 命令设置给现场机的那两个值，双方要一致。
+ * 9011、9012 和单条参数响应（1011、1061、1063、3017~3019）沿用请求的 QN；两版附录 C 里历史数据、日志、状态这类回包
+ * 每条都是新 QN（2017 C.20~C.23、C.47~C.50，2025 C.24~C.26、C.48、C.50、C.55~C.58），要按设备、命令和时间段归属，
+ * 规则见 {@link #onPacket(Hj212Packet)}。
+ * <p>
+ * 超时时间内没收到 9011 就重发（同一个 QN），重发次数用完才算失败：超时时间和重发次数就是 1000 命令设置给现场机的那两个值，
+ * 双方要一致，默认按表 1 的 GPRS / 4G 取 10 秒、3 次。收到 9011 之后按执行超时等回包，每收到一包都重新计时。
  */
 public class Hj212CommandSender {
 
@@ -53,6 +63,21 @@ public class Hj212CommandSender {
      */
     public static final String ATTR_KEY = "hj212.key";
 
+    /**
+     * 新 QN 回包怎么归属到请求
+     */
+    public enum AttributionPolicy {
+        /**
+         * 默认：请求带时间段的，回包 DataTime 必须落在段内。误归属会让实时数据被当成提取数据、不触发报警，
+         * 漏归属只是少一个 requested 标记、数据照样入库，所以宁可漏
+         */
+        STRICT,
+        /**
+         * DataTime 不在段内、但只有一个候选请求时也归属，包上记 {@code DATATIME_OUT_OF_RANGE}（2025 C.60 示例就是这样）
+         */
+        LENIENT
+    }
+
     public static final class Result {
         public final String qn;
         public volatile int qnRtn;
@@ -60,7 +85,7 @@ public class Hj212CommandSender {
         public final List<Hj212Packet> data = Collections.synchronizedList(new ArrayList<>());
         public volatile int sendTimes;
         /**
-         * 通知类命令（比如 2012 停止察看实时数据）：现场机回 9013 通知应答，没有 9011 / 9012
+         * 通知类命令（比如 2012 停止上传实时数据）：现场机回 9013 通知应答，没有 9011 / 9012
          */
         public volatile boolean notified;
 
@@ -86,27 +111,67 @@ public class Hj212CommandSender {
         }
     }
 
-    private static final class Pending {
+    static final class Pending {
         final Hj212Packet request;
+        final Channel channel;
         final Result result;
         final CompletableFuture<Result> future = new CompletableFuture<>();
+        final int execTimeoutSeconds;
+        final int overTimeSeconds;
+        final int reCount;
+        /** 请求带的时间段，按 14 位补齐；不带时间段为 null */
+        final String begin;
+        final String end;
         volatile boolean ready;
         volatile ScheduledFuture<?> retry;
-        volatile ScheduledFuture<?> total;
+        volatile ScheduledFuture<?> exec;
 
-        Pending(Hj212Packet request) {
+        Pending(Hj212Packet request, Channel channel, int execTimeoutSeconds, int overTimeSeconds, int reCount) {
             this.request = request;
+            this.channel = channel;
             this.result = new Result(request.getQn());
+            this.execTimeoutSeconds = execTimeoutSeconds;
+            this.overTimeSeconds = overTimeSeconds;
+            this.reCount = reCount;
+            String b = request.getParam("BeginTime");
+            String e = request.getParam("EndTime");
+            this.begin = b != null && e != null ? pad(b) : null;
+            this.end = b != null && e != null ? pad(e) : null;
+        }
+
+        boolean hasRange() {
+            return begin != null;
+        }
+
+        boolean inRange(Hj212Packet p) {
+            String t = p.getParam("DataTime");
+            if (t == null) {
+                return false;
+            }
+            String dt = pad(t);
+            return dt.compareTo(begin) >= 0 && dt.compareTo(end) <= 0;
         }
     }
+
+    /**
+     * 不带时间段的请求，用新 QN 回包时只认这几类：参数、信息类的单次响应（3015 只在 2017 版是请求）
+     */
+    private static final Set<String> NEW_QN_WITHOUT_RANGE = new HashSet<>(Arrays.asList(
+            Hj212Commands.GET_TIME, Hj212Commands.GET_RTD_INTERVAL, Hj212Commands.GET_MIN_INTERVAL,
+            Hj212Commands.GET_SAMPLE_PERIOD, Hj212Commands.GET_SAMPLE_OUT_TIME, Hj212Commands.GET_SN,
+            Hj212Commands.GET_INFO));
 
     private final SessionManager sessions;
     private final Map<String, Pending> pending = new ConcurrentHashMap<>();
     private final AtomicLong lastQn = new AtomicLong();
-    private volatile int overTimeSeconds = 5;
+    private final Map<String, int[]> deviceRetry = new ConcurrentHashMap<>();
+    private volatile int overTimeSeconds = 10;
     private volatile int reCount = 3;
     private volatile Hj212Codecs.KeyLookup keys;
     private volatile Hj212KeyEvents keyEvents;
+    private volatile AttributionPolicy attributionPolicy = AttributionPolicy.STRICT;
+    private volatile Supplier<String> qnGenerator;
+    private volatile Supplier<LocalDateTime> clock = () -> LocalDateTime.now(GMT8);
 
     public Hj212CommandSender(SessionManager sessions) {
         this.sessions = sessions;
@@ -127,7 +192,8 @@ public class Hj212CommandSender {
     }
 
     /**
-     * 平台等 9011 的超时和重发次数。用 1000 命令设置现场机时，同时调用这里，两边保持一致
+     * 平台等 9011 的超时和重发次数，所有设备的默认值（标准表 1：GPRS、4G 等 10 秒 3 次，ADSL 5 秒，NB-IoT 30 秒 5 次）。
+     * 单台设备用 {@link #setRetry(String, int, int)}
      */
     public void setRetry(int overTimeSeconds, int reCount) {
         this.overTimeSeconds = overTimeSeconds;
@@ -135,93 +201,166 @@ public class Hj212CommandSender {
     }
 
     /**
+     * 单台设备的超时和重发次数（不同网络的设备混接时）。下发 1000 执行成功后会自动按设置的值更新
+     */
+    public void setRetry(String mn, int overTimeSeconds, int reCount) {
+        deviceRetry.put(mn, new int[]{overTimeSeconds, reCount});
+    }
+
+    public void setAttributionPolicy(AttributionPolicy policy) {
+        this.attributionPolicy = policy;
+    }
+
+    /**
+     * QN 生成规则，默认严格递增的毫秒时间戳（东八区）。对话回放测试可以注入原文里的 QN
+     */
+    public void setQnGenerator(Supplier<String> qnGenerator) {
+        this.qnGenerator = qnGenerator;
+    }
+
+    /**
+     * 时钟，校时（1012）下发的时间从这里取，默认东八区系统时间
+     */
+    public void setClock(Supplier<LocalDateTime> clock) {
+        this.clock = clock;
+    }
+
+    LocalDateTime now() {
+        return clock.get();
+    }
+
+    /**
      * 下发命令。
      *
      * @param params         CP 里的参数，比如 SystemTime、BeginTime、PolId
-     * @param timeoutSeconds 收到 9011 之后，等 9012 的最长时间（历史数据可能要传很久）
+     * @param timeoutSeconds 收到 9011 之后，多久没收到回包就判失败（每收到一包重新计时）
      */
     public CompletableFuture<Result> send(String mn, String cn, Map<String, String> params, int timeoutSeconds) {
-        Session session = sessions.get(mn);
+        return send(Hj212Request.of(mn, cn).params(params).execTimeoutSeconds(timeoutSeconds));
+    }
+
+    /**
+     * 下发命令，ST、QN、Flag 是否要求应答、执行超时、加密方式都可以指定
+     */
+    public CompletableFuture<Result> send(Hj212Request req) {
+        Session session = sessions.get(req.mn());
         if (session == null || !session.isActive()) {
-            CompletableFuture<Result> f = new CompletableFuture<>();
-            f.completeExceptionally(new IllegalStateException("设备 " + mn + " 不在线"));
-            return f;
+            return failed(new IllegalStateException("设备 " + req.mn() + " 不在线"));
         }
-        String st = session.getAttribute(ATTR_ST);
+        String st = req.st() != null ? req.st() : session.getAttribute(ATTR_ST);
         String pw = session.getAttribute(ATTR_PW);
         Integer version = session.getAttribute(ATTR_VERSION);
         // 按现场机的版本组包：给 2005 版的数采仪发 2017 版的版本号，它可能不认
-        Hj212Packet p = new Hj212Packet().setQn(nextQn()).setSt(st != null ? st : "32").setCn(cn).setPw(pw).setMn(mn)
-                .setFlag((version != null ? version : Hj212Packet.VERSION_2017) << 2 | Hj212Packet.FLAG_NEED_ACK);
-        if (params != null) {
-            params.forEach(p::putParam);
+        Hj212Packet p = new Hj212Packet().setQn(req.qn() != null ? req.qn() : nextQn()).setSt(st != null ? st : "32")
+                .setCn(req.cn()).setPw(pw).setMn(req.mn())
+                .setFlag((version != null ? version : Hj212Packet.VERSION_2017) << 2 | (req.needAck() ? Hj212Packet.FLAG_NEED_ACK : 0));
+        req.params().forEach(p::putParam);
+        return dispatch(p, session.getChannel(), req);
+    }
+
+    /**
+     * 加密、登记、发出
+     */
+    CompletableFuture<Result> dispatch(Hj212Packet p, Channel channel, Hj212Request req) {
+        String mn = p.getMn();
+        boolean encrypt;
+        switch (req.encryption()) {
+            case NEVER:
+                encrypt = false;
+                break;
+            case ALWAYS:
+                encrypt = true;
+                break;
+            default:
+                // 6.4.4：平台下发的命令里只有 1014 要加密（用旧密钥，附录 C.8），2xxx、3020 请求不加密
+                encrypt = Hj212Crypto.mustEncrypt(p.getCn(), Hj212Crypto.Direction.DOWNLINK, p.version());
         }
-        if (Hj212Crypto.mustEncrypt(cn, Hj212Crypto.Direction.DOWNLINK, p.version())) {
-            // 6.4.4：平台下发的命令里只有 1014 要加密（用旧密钥，附录 C.8），2xxx、3020 请求不加密。
+        if (encrypt) {
             // 密钥从登记处取，不从最近一条报文取：设备的心跳、9011 都是明文，不能因此把 1014 明文发出去
             Hj212Codecs.KeyLookup k = keys;
             byte[] cipherKey = k == null ? null : k.currentKey(mn);
             if (cipherKey == null) {
-                CompletableFuture<Result> f = new CompletableFuture<>();
-                f.completeExceptionally(new IllegalStateException("设备 " + mn + " 没有登记通信密钥，" + cn + " 不能明文下发"));
-                return f;
+                return failed(new IllegalStateException("设备 " + mn + " 没有登记通信密钥，" + p.getCn() + " 不能明文下发"));
             }
             p.encryptWith(cipherKey);
         }
-        Pending pd = new Pending(p);
+        int[] retry = deviceRetry.get(mn);
+        Pending pd = new Pending(p, channel, req.execTimeoutSeconds(),
+                retry != null ? retry[0] : overTimeSeconds, retry != null ? retry[1] : reCount);
         String key = key(mn, p.getQn());
         pending.put(key, pd);
-        transmit(session, pd, key, timeoutSeconds);
-        return pd.future.whenComplete((r, e) -> {
-            pending.remove(key);
-            if (pd.retry != null) {
-                pd.retry.cancel(false);
-            }
-            if (pd.total != null) {
-                pd.total.cancel(false);
-            }
+        pd.future.whenComplete((r, e) -> {
+            pending.remove(key, pd);
+            cancel(pd.retry);
+            cancel(pd.exec);
         });
+        if (!req.needAck()) {
+            // 不要求应答：现场机不回 9011，发出去就算完成
+            pd.result.sendTimes = 1;
+            channel.writeAndFlush(p);
+            pd.future.complete(pd.result);
+            return pd.future;
+        }
+        transmit(pd);
+        return pd.future;
     }
 
-
-    private void transmit(Session session, Pending pd, String key, int timeoutSeconds) {
+    private void transmit(Pending pd) {
         if (pd.future.isDone() || pd.ready) {
             return;
         }
-        if (pd.result.sendTimes > reCount) {
-            pd.future.completeExceptionally(new TimeoutException("重发 " + reCount + " 次仍没有收到请求应答 9011"));
+        if (pd.result.sendTimes > pd.reCount) {
+            pd.future.completeExceptionally(new TimeoutException("重发 " + pd.reCount + " 次仍没有收到请求应答 9011"));
             return;
         }
         if (pd.result.sendTimes > 0) {
             log.info("{} 没有收到 {} 的请求应答，第 {} 次重发（QN 不变）", pd.request.getMn(), pd.request.getCn(), pd.result.sendTimes);
             if (Hj212Commands.SET_TIME.equals(pd.request.getCn())) {
                 // 校时命令重发时要换成当前时间：原样重发的话，现场机会被设成几秒之前的时间
-                pd.request.putParam("SystemTime", LocalDateTime.now(GMT8).format(SYSTEM_TIME));
+                pd.request.putParam("SystemTime", now().format(SYSTEM_TIME));
             }
         }
         pd.result.sendTimes++;
-        session.write(pd.request);
-        pd.retry = session.getChannel().eventLoop().schedule(() -> transmit(session, pd, key, timeoutSeconds),
-                overTimeSeconds, TimeUnit.SECONDS);
-        if (pd.result.sendTimes == 1) {
-            // 总超时：收到 9011 之后最多再等 timeoutSeconds 秒
-            pd.total = session.getChannel().eventLoop().schedule(() -> pd.future.completeExceptionally(
-                    new TimeoutException("没有收到执行结果 9012")), (long) overTimeSeconds * (reCount + 1) + timeoutSeconds, TimeUnit.SECONDS);
-        }
+        pd.channel.writeAndFlush(pd.request);
+        pd.retry = pd.channel.eventLoop().schedule(() -> transmit(pd), pd.overTimeSeconds, TimeUnit.SECONDS);
     }
 
     /**
-     * 现场机发来的包，如果是某个请求的回复（9011 / 9012 / 9013 或者带同一个 QN 的数据），在这里处理。
-     * <p>
-     * 2025 版不一样：提取历史数据、提取日志时，返回的每一包数据都有自己的新 QN（附录 C.24~C.26、C.48），
-     * 按 QN 对不上。这时按"同一台设备、同一个 CN、已经回过 9011、还没回 9012"的请求来归属。
+     * 执行超时从最近一次收到 9011 或者回包起算（6.2.2：收到请求应答或一个分包后规定时间内没有返回数据或执行结果才算超时）
+     */
+    private void touchExec(Pending pd) {
+        cancel(pd.exec);
+        if (pd.future.isDone()) {
+            return;
+        }
+        pd.exec = pd.channel.eventLoop().schedule(() -> pd.future.completeExceptionally(
+                new TimeoutException(pd.execTimeoutSeconds + " 秒没有收到回包或执行结果 9012")), pd.execTimeoutSeconds, TimeUnit.SECONDS);
+    }
+
+    /**
+     * 现场机发来的包，如果是某个请求的回复（9011 / 9012 / 9013 或者返回的数据），在这里处理。归属规则（命中即停）：
+     * <ol>
+     *     <li>MN + QN 和进行中的请求一样</li>
+     *     <li>9011~9015 交互命令只按 QN 归属（2017 C.43 的 9011 印错了 QN，就归不上）</li>
+     *     <li>候选：同 MN、同 CN、已回 9011、还没结束、会返回数据的请求</li>
+     *     <li>请求带 BeginTime / EndTime：回包的 DataTime 要落在段内（两端都含）。提取用电历史期间同 CN 的实时上传
+     *     （2025 C.39）就不会被吸走</li>
+     *     <li>请求不带时间段：只认 1011、1061、1063、3017、3018、3019、3020（2017 版还有 3015）。
+     *     取实时数据（2011、2021）之后的周期上传不归属</li>
+     *     <li>多个候选取 QN 最新的</li>
+     *     <li>{@link AttributionPolicy#LENIENT}：DataTime 不在段内但候选只有一个，也归属并记异常</li>
+     * </ol>
+     * 全版本适用。归属上的数据进 {@link Result#data}，执行超时重新计时。
      *
      * @return true 表示是请求的回复
      */
     public boolean onPacket(Hj212Packet p) {
+        if (p.getCn() == null || p.getMn() == null) {
+            return false;
+        }
         Pending pd = pending.get(key(p.getMn(), p.getQn()));
         if (pd == null) {
-            pd = waitingForData(p);
+            pd = attribute(p);
         }
         if (pd == null) {
             return false;
@@ -231,33 +370,18 @@ public class Hj212CommandSender {
                 int rtn = parseInt(p.getParam("QnRtn"));
                 pd.result.qnRtn = rtn;
                 pd.ready = true;
-                if (pd.retry != null) {
-                    pd.retry.cancel(false);
-                }
+                cancel(pd.retry);
                 if (rtn != Hj212Commands.QN_READY) {
                     // 请求被拒绝，后面不会有执行结果
                     pd.future.complete(pd.result);
+                } else {
+                    touchExec(pd);
                 }
                 break;
             }
             case Hj212Commands.EXEC_RESULT:
                 pd.result.exeRtn = parseInt(p.getParam("ExeRtn"));
-                if (Hj212Commands.SET_PASSWORD.equals(pd.request.getCn()) && pd.result.isSuccess()) {
-                    // 改密码成功：马上换成新密码，否则紧接着下发的命令还带着旧密码，现场机回"PW 错误"
-                    Session s = sessions.get(p.getMn());
-                    if (s != null) {
-                        s.setAttribute(ATTR_PW, pd.request.getParam("NewPW"));
-                    }
-                }
-                Hj212KeyEvents ke = keyEvents;
-                if (Hj212Commands.SECRET_KEY.equals(pd.request.getCn()) && pd.result.isSuccess() && ke != null
-                        && pd.request.getParam("NewSK") != null) {
-                    try {
-                        ke.onKeyChanged(pd.request.getMn(), pd.request.getParam("NewSK"), pd.request.getParam("SKCreateTime"));
-                    } catch (RuntimeException e) {
-                        log.warn("{} 新密钥回调失败", pd.request.getMn(), e);
-                    }
-                }
+                onExecuted(pd, p);
                 pd.future.complete(pd.result);
                 break;
             case Hj212Commands.NOTIFY_ACK:
@@ -266,26 +390,86 @@ public class Hj212CommandSender {
                 break;
             default:
                 pd.result.data.add(p);
+                if (pd.ready) {
+                    touchExec(pd);
+                }
         }
         return true;
     }
 
     /**
-     * 2025 版的命令返回数据：找这台设备正在等数据的同 CN 请求。只认 2025 版的包，2017 版回包的 QN 和请求一样，不需要猜
+     * 执行成功后的连带处理：改密码、设置重发参数、换密钥
      */
-    private Pending waitingForData(Hj212Packet p) {
-        if (p.version() < Hj212Packet.VERSION_2025 || p.getCn() == null || p.getCn().startsWith("9")) {
+    private void onExecuted(Pending pd, Hj212Packet p) {
+        if (!pd.result.isSuccess()) {
+            return;
+        }
+        String cn = pd.request.getCn();
+        String mn = pd.request.getMn();
+        if (Hj212Commands.SET_PASSWORD.equals(cn)) {
+            // 改密码成功：马上换成新密码，否则紧接着下发的命令还带着旧密码，现场机回"PW 错误"
+            Session s = sessions.get(p.getMn());
+            if (s != null) {
+                s.setAttribute(ATTR_PW, pd.request.getParam("NewPW"));
+            }
+        }
+        if (Hj212Commands.SET_TIMEOUT.equals(cn)) {
+            // 1000 设置成功：平台这边等 9011 的超时、重发次数和现场机保持一致
+            int over = parseInt(pd.request.getParam("OverTime"));
+            int re = parseInt(pd.request.getParam("ReCount"));
+            if (over > 0 && over != Hj212Commands.QN_UNKNOWN && re >= 0 && re != Hj212Commands.QN_UNKNOWN) {
+                setRetry(mn, over, re);
+            }
+        }
+        Hj212KeyEvents ke = keyEvents;
+        if (Hj212Commands.SECRET_KEY.equals(cn) && ke != null && pd.request.getParam("NewSK") != null) {
+            try {
+                ke.onKeyChanged(mn, pd.request.getParam("NewSK"), pd.request.getParam("SKCreateTime"));
+            } catch (RuntimeException e) {
+                log.warn("{} 新密钥回调失败", mn, e);
+            }
+        }
+    }
+
+    /**
+     * 新 QN 的回包找请求，规则见 {@link #onPacket(Hj212Packet)}
+     */
+    private Pending attribute(Hj212Packet p) {
+        if (p.getCn().startsWith("90")) {
+            return null;
+        }
+        List<Pending> candidates = new ArrayList<>();
+        for (Pending pd : pending.values()) {
+            if (pd.ready && !pd.future.isDone() && pd.request.getCn().equals(p.getCn()) && pd.request.getMn().equals(p.getMn())) {
+                Hj212Commands.Spec spec = Hj212Commands.spec(pd.request.getCn(), pd.request.version());
+                if (spec == null || spec.replyStyle != Hj212Commands.ReplyStyle.NONE) {
+                    candidates.add(pd);
+                }
+            }
+        }
+        if (candidates.isEmpty()) {
             return null;
         }
         Pending found = null;
-        for (Pending pd : pending.values()) {
-            if (pd.ready && !pd.future.isDone() && pd.request.getCn().equals(p.getCn())
-                    && pd.request.getMn().equals(p.getMn())
-                    && (found == null || pd.request.getQn().compareTo(found.request.getQn()) > 0)) {
+        for (Pending pd : candidates) {
+            boolean ok = pd.hasRange() ? pd.inRange(p) : acceptsWithoutRange(pd.request);
+            if (ok && (found == null || pd.request.getQn().compareTo(found.request.getQn()) > 0)) {
                 found = pd;
             }
         }
+        if (found == null && attributionPolicy == AttributionPolicy.LENIENT && candidates.size() == 1
+                && candidates.get(0).hasRange()) {
+            found = candidates.get(0);
+            p.addAnomaly(new Hj212Anomaly(Hj212Anomaly.Type.DATATIME_OUT_OF_RANGE, -1,
+                    p.getParam("DataTime") + " 不在 " + found.begin + "~" + found.end));
+        }
         return found;
+    }
+
+    private static boolean acceptsWithoutRange(Hj212Packet request) {
+        String cn = request.getCn();
+        return NEW_QN_WITHOUT_RANGE.contains(cn)
+                || Hj212Commands.OVER_LIMIT_SAMPLE.equals(cn) && request.version() < Hj212Packet.VERSION_2025;
     }
 
     public int pendingCount() {
@@ -295,7 +479,11 @@ public class Hj212CommandSender {
     /**
      * QN 精确到毫秒。同一毫秒发两条命令的话，QN 会重复，回复就分不清是哪一条的，所以要保证递增
      */
-    private String nextQn() {
+    String nextQn() {
+        Supplier<String> g = qnGenerator;
+        if (g != null) {
+            return g.get();
+        }
         long now = LocalDateTime.now(GMT8).toInstant(GMT8).toEpochMilli();
         long qn = lastQn.updateAndGet(prev -> Math.max(prev + 1, now));
         return LocalDateTime.ofEpochSecond(qn / 1000, (int) (qn % 1000) * 1_000_000, GMT8).format(QN);
@@ -303,6 +491,29 @@ public class Hj212CommandSender {
 
     private static String key(String mn, String qn) {
         return mn + "/" + qn;
+    }
+
+    /**
+     * 时间串按 14 位比较，不足的右边补 0（20240601 → 20240601000000）
+     */
+    static String pad(String t) {
+        StringBuilder sb = new StringBuilder(t.trim());
+        while (sb.length() < 14) {
+            sb.append('0');
+        }
+        return sb.toString();
+    }
+
+    private static void cancel(ScheduledFuture<?> f) {
+        if (f != null) {
+            f.cancel(false);
+        }
+    }
+
+    private static CompletableFuture<Result> failed(Throwable t) {
+        CompletableFuture<Result> f = new CompletableFuture<>();
+        f.completeExceptionally(t);
+        return f;
     }
 
     private static int parseInt(String s) {

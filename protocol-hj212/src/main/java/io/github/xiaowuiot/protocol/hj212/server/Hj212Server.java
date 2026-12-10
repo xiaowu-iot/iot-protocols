@@ -16,12 +16,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 
 /**
  * 212 接入服务。
@@ -44,6 +43,9 @@ public class Hj212Server {
         this.sessions = b.sessions != null ? b.sessions : new SessionManager();
         this.commandSender = new Hj212CommandSender(sessions);
         commandSender.setKeys(b.keys);
+        if (b.clock != null) {
+            commandSender.setClock(b.clock);
+        }
         Handler handler = new Handler(sessions, b.passwordChecker, b.listener, commandSender, b.autoTimeSync);
         handler.setLockIdentity(b.lockIdentity);
         handler.setAckPolicy(b.ackPolicy);
@@ -194,16 +196,16 @@ public class Hj212Server {
          */
         private void deliver(ChannelHandlerContext ctx, Session session, Hj212Packet p, String ack) {
             if (commandSender.onPacket(p)) {
-                if (!Hj212Commands.isData(p.getCn())) {
+                if (!deliveredWhenRequested(p.getCn())) {
                     // 9011 / 9012 / 9013，以及参数命令的返回数据（比如 1011 的现场机时间）：交给等待方就够了。
-                    // 要求应答的照样回（2017 C.34 的 3015 留样响应、2025 C.48 提取回来的日志）
+                    // 要求应答的照样回
                     if (ack != null) {
                         ctx.writeAndFlush(ackPacket(p, ack));
                     }
                     return;
                 }
-                // 平台提取的历史数据：也交给业务处理（补进数据库）。两版都是 Flag 要求应答就回 9014
-                // （2025 C.56、2017 C.48），否则现场机会重发
+                // 平台提取回来的数据（历史数据、3020 日志和状态、3019 标识、2017 的 3015 留样信息）：标上 requested，
+                // 也交给业务处理（补进数据库），实时报警可以按这个标记跳过。Flag 要求应答就回 9014（2025 C.56、2017 C.48）
                 p.markRequested();
             }
             if (Hj212Commands.HEARTBEAT.equals(p.getCn())) {
@@ -226,6 +228,15 @@ public class Hj212Server {
                     ctx.writeAndFlush(ackPacket(packet, lateAck));
                 }
             });
+        }
+
+        /**
+         * 提取回来的哪些数据也交给 Listener：监测数据 2xxx 和现场机信息类 3015、3019、3020（现场机也会主动上传，业务要入库）。
+         * 参数响应（1011、1061、1063、3017、3018）只进 {@link Hj212CommandSender.Result#data}
+         */
+        private static boolean deliveredWhenRequested(String cn) {
+            return cn.length() == 4 && cn.charAt(0) == '2' || Hj212Commands.OVER_LIMIT_SAMPLE.equals(cn)
+                    || Hj212Commands.GET_SN.equals(cn) || Hj212Commands.GET_INFO.equals(cn);
         }
 
         private static Hj212Packet ackPacket(Hj212Packet p, String ackCn) {
@@ -260,9 +271,16 @@ public class Hj212Server {
             if (!autoTimeSync) {
                 return;
             }
-            String now = LocalDateTime.now(ZoneOffset.ofHours(8)).format(SYSTEM_TIME);
-            log.info("{} 现场机请求校时，下发平台时间 {}", p.getMn(), now);
-            commandSender.send(p.getMn(), Hj212Commands.SET_TIME, Collections.singletonMap("SystemTime", now), 10)
+            String now = commandSender.now().format(SYSTEM_TIME);
+            // 1013 带污染物编码表示请求校对应的仪表，1012 要带同一个 PolId 才是设那台仪表的时间（2025 C.5、C.6，2017 C.3、C.4）
+            String polId = p.getParam("PolId");
+            log.info("{} 现场机请求校时{}，下发平台时间 {}", p.getMn(), polId == null ? "" : "（" + polId + "）", now);
+            Hj212Request req = Hj212Request.of(p.getMn(), Hj212Commands.SET_TIME).execTimeoutSeconds(10);
+            if (polId != null) {
+                req.param("PolId", polId);
+            }
+            req.param("SystemTime", now);
+            commandSender.send(req)
                     .whenComplete((r, e) -> log.info("{} 校时结果：{}", p.getMn(), e == null ? r : e.toString()));
         }
 
@@ -323,6 +341,7 @@ public class Hj212Server {
         private AckPolicy ackPolicy = AckPolicy.STANDARD;
         private Hj212Split.SplitMode splitMode = Hj212Split.SplitMode.PASS_THROUGH;
         private Hj212Split.GroupListener splitListener;
+        private Supplier<LocalDateTime> clock;
 
         /**
          * 分包交出方式：PASS_THROUGH（默认）每包立即交给 Listener；MERGE 收齐再合并成一包交出（0.1 版的做法）
@@ -396,6 +415,14 @@ public class Hj212Server {
          */
         public Builder autoTimeSync(boolean on) {
             this.autoTimeSync = on;
+            return this;
+        }
+
+        /**
+         * 平台时钟，校时下发的时间从这里取，默认东八区系统时间
+         */
+        public Builder clock(Supplier<LocalDateTime> clock) {
+            this.clock = clock;
             return this;
         }
 
