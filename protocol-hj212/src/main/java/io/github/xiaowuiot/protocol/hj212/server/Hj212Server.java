@@ -197,6 +197,10 @@ public class Hj212Server {
             }
             String expectedMn = ctx.channel().attr(Hj212CommandSender.EXPECTED_MN).get();
             boolean activating = received.getMn().equals(expectedMn) && SessionManager.get(ctx.channel()) == null;
+            // 赋码中的现场机用新 MN 回 9011 / 9012：这条连接上可能已经有会话（之前用旧 MN 上报过、后来被重置又发了 1001，
+            // 或者上一次赋码失败留下的），这时允许换成新 MN
+            boolean activationReply = received.getMn().equals(expectedMn)
+                    && (Hj212Commands.REQUEST_ACK.equals(received.getCn()) || Hj212Commands.EXEC_RESULT.equals(received.getCn()));
             if (!passwordChecker.test(received.getMn(), received.getPw())) {
                 log.warn("{} 设备 {} 密码错误，丢弃", ctx.channel(), received.getMn());
                 // 现场机每条数据都带密码，密码错了每条都会失败：同一条连接上同一个 MN 只记一次
@@ -206,7 +210,8 @@ public class Hj212Server {
                 return;
             }
             Session session = SessionManager.get(ctx.channel());
-            if (lockIdentity && session != null && !session.getDeviceId().equals(received.getMn())) {
+            boolean switching = activationReply && session != null && !session.getDeviceId().equals(received.getMn());
+            if (lockIdentity && session != null && !session.getDeviceId().equals(received.getMn()) && !switching) {
                 // 一条连接只认第一个通过校验的 MN：防止已经连上的设备冒用别的 MN 上报数据（顶掉真设备的会话、写进别人的数据）。
                 // 数采仪改了 MN 会重新连接，正常不会在同一条连接上换
                 SWITCH_LOG.warn("同一条连接上 MN 变了，丢弃", ctx.channel() + " " + session.getDeviceId() + " -> " + received.getMn(), null);
@@ -215,11 +220,19 @@ public class Hj212Server {
             if (session == null || !session.getDeviceId().equals(received.getMn())) {
                 // 第一条合法数据到达时上线。没有锁定身份时 MN 变了：旧设备下线，按新设备处理
                 if (session != null) {
+                    if (switching) {
+                        log.info("{} 联网激活换号：{} -> {}", ctx.channel(), session.getDeviceId(), received.getMn());
+                    }
                     sessions.unregister(ctx.channel());
                 }
-                // 激活中的数采仪用新 MN 回 9011：这条连接之前没有会话（1001 时 MN 为空不建会话），按新 MN 上线
-                sessions.authResult(PROTOCOL, ctx.channel(), received.getMn(), activating ? "激活" : "密码校验", true, null);
+                // 激活中的数采仪用新 MN 回 9011：按新 MN 上线。赋码最终没成功的话，这个会话由 CommandSender 撤掉
+                boolean forActivation = activating || switching;
+                sessions.authResult(PROTOCOL, ctx.channel(), received.getMn(), forActivation ? "激活" : "密码校验", true, null);
                 session = sessions.register(received.getMn(), PROTOCOL, ctx.channel());
+                if (forActivation) {
+                    // 存连接上记的那个字符串对象：撤销时按引用比较（Attribute.compareAndSet）
+                    ctx.channel().attr(Hj212CommandSender.ACTIVATION_SESSION).set(expectedMn);
+                }
             }
             session.touch();
             // 平台下发命令时要用和设备一样的 ST、PW。不能只从数据包里取：现场机上线后第一条可能是 1013 校时请求，

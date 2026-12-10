@@ -274,6 +274,98 @@ class ActivationTest {
         assertEquals(1, h.sender.pendingActivations().size());
     }
 
+    /**
+     * 连接上已经有会话（之前用旧 MN 上报过，设备被重置后又发了 MN 为空的 1001）：新 MN 回的 9011 / 9012 不被身份锁定拦下，
+     * 旧会话下线、按新 MN 上线
+     */
+    @Test
+    void activationOnConnectionWithExistingSession() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        String oldMn = "010000A8900016F000169DC1";
+        h.online(oldMn, Hj212Packet.VERSION_2025, "32");
+        assertNotNull(h.sessions.get(oldMn));
+        h.inject(table("C.2").get(0));
+        h.readData();
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(SN, NEW_MN);
+        assertEquals(table("C.3").get(0).norm, h.readData());
+        h.inject(table("C.3").get(1));
+        h.inject(table("C.3").get(2));
+        assertTrue(f.get().isSuccess());
+        assertEquals(Arrays.asList(NEW_MN + "/" + SN), r.activated);
+        assertNull(h.sessions.get(oldMn));
+        assertTrue(h.sessions.get(NEW_MN).getChannel() == h.ch);
+        // 激活之后照旧锁定身份：旧 MN 的数据不再收
+        h.inject("QN=20240601090000000;ST=32;CN=2011;PW=123456;MN=" + oldMn + ";Flag=8;CP=&&DataTime=20240601090000&&");
+        assertTrue(h.received.isEmpty());
+    }
+
+    /**
+     * 没在赋码的连接上，换一个 MN 回 9011 照旧被身份锁定拦下
+     */
+    @Test
+    void replyWithUnexpectedMnStillLocked() {
+        DialogHarness h = harness(new Recorder());
+        String oldMn = "010000A8900016F000169DC1";
+        h.online(oldMn, Hj212Packet.VERSION_2025, "32");
+        h.inject(table("C.3").get(1));
+        assertNull(h.sessions.get(NEW_MN));
+        assertNotNull(h.sessions.get(oldMn));
+    }
+
+    /**
+     * 第一次赋码被现场机拒绝（已经用那个 MN 回了 9011）：为赋码建的会话撤掉；同一条连接再赋另一个 MN 能成功
+     */
+    @Test
+    void retryWithAnotherMnAfterRejection() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        h.readData();
+        String firstMn = "010000A8900016F000169DC7";
+        CompletableFuture<Hj212CommandSender.Result> first = h.sender.activate(SN, firstMn);
+        h.readData();
+        h.inject(table("C.3").get(1).norm.replace(NEW_MN, firstMn).replace("QnRtn=1", "QnRtn=2"));
+        assertFalse(first.get().isSuccess());
+        assertNull(h.sessions.get(firstMn));
+        assertEquals(0, h.sessions.size());
+
+        CompletableFuture<Hj212CommandSender.Result> second = h.sender.activate(SN, NEW_MN);
+        assertEquals(table("C.3").get(0).norm, h.readData());
+        h.inject(table("C.3").get(1));
+        h.inject(table("C.3").get(2));
+        assertTrue(second.get().isSuccess());
+        assertEquals(Arrays.asList(NEW_MN + "/" + SN), r.activated);
+        assertTrue(h.sessions.get(NEW_MN).getChannel() == h.ch);
+        assertNull(h.sessions.get(firstMn));
+    }
+
+    /**
+     * 9011 准备执行、9012 执行失败：为赋码建的会话同样撤掉，之后再赋另一个 MN（会话换号）也能成功
+     */
+    @Test
+    void execFailureRemovesTemporarySession() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        h.readData();
+        String firstMn = "010000A8900016F000169DC7";
+        CompletableFuture<Hj212CommandSender.Result> first = h.sender.activate(SN, firstMn);
+        h.readData();
+        h.inject(table("C.3").get(1).norm.replace(NEW_MN, firstMn));
+        assertNotNull(h.sessions.get(firstMn));
+        h.inject(table("C.3").get(2).norm.replace(NEW_MN, firstMn).replace("ExeRtn=1", "ExeRtn=2"));
+        assertFalse(first.get().isSuccess());
+        assertNull(h.sessions.get(firstMn));
+
+        CompletableFuture<Hj212CommandSender.Result> second = h.sender.activate(SN, NEW_MN);
+        h.readData();
+        h.inject(table("C.3").get(1));
+        h.inject(table("C.3").get(2));
+        assertTrue(second.get().isSuccess());
+        assertNotNull(h.sessions.get(NEW_MN));
+    }
+
     @Test
     void unknownHardwareSn() {
         DialogHarness h = harness(new Recorder());

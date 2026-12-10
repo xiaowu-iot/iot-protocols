@@ -509,9 +509,15 @@ public class Hj212CommandSender {
     // ===== 联网激活（2025 版 1001 / 1002） =====
 
     /**
-     * 连接上记下"激活后应该用的 MN"：现场机回 9011 时 MN 从空变成这个值，身份检查放行
+     * 连接上记下"激活后应该用的 MN"：现场机回 9011 时 MN 从空变成这个值，身份检查放行。
+     * 这条连接上已经有别的 MN 的会话时（设备重置后重新激活、上一次赋码失败），这个 MN 回的 9011 / 9012 也放行并换号
      */
     static final AttributeKey<String> EXPECTED_MN = AttributeKey.valueOf("hj212.expectedMn");
+
+    /**
+     * 连接上的会话是为赋码建的（现场机用新 MN 回 9011 时）：赋码没成功的话撤掉，记的是那个新 MN
+     */
+    static final AttributeKey<String> ACTIVATION_SESSION = AttributeKey.valueOf("hj212.activationSession");
 
     /**
      * 待激活表：连接 + 硬件序号 → 数采仪。没激活的数采仪不进会话表（MN 都是空的，进了会互相顶掉）
@@ -626,8 +632,17 @@ public class Hj212CommandSender {
             channel.attr(EXPECTED_MN).compareAndSet(newMn, null);
             Hj212ActivationHandler h = activationHandler;
             boolean ok = e == null && r.isSuccess();
+            boolean temporary = channel.attr(ACTIVATION_SESSION).compareAndSet(newMn, null);
             if (ok) {
                 activations.remove(activationKey(channel, hardwareSn), a);
+            } else if (temporary) {
+                // 现场机用新 MN 回了 9011（拒绝或者之后没有成功）：为这次赋码建的会话撤掉，
+                // 这条连接还能再赋别的 MN，现场机接着用原来的 MN 上报也能重新上线
+                Session s = SessionManager.get(channel);
+                if (s != null && newMn.equals(s.getDeviceId())) {
+                    sessions.unregister(channel);
+                    log.info("{} 赋码 {} 没有成功，撤掉为激活建的会话", channel, newMn);
+                }
             }
             if (h == null) {
                 return;

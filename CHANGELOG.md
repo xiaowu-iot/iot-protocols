@@ -39,7 +39,8 @@
 - 1013 带 PolId 时，自动下发的 1012 带同一个 PolId（附录 C.5、C.6）；
 - 提取回来的 3015、3019、3020 数据也交给 Listener；
 - 服务端定时清理超时没收齐的分包组；
-- 组包器逐包交出时只记包号、不留报文（监听器覆盖了 `GroupListener.onComplete(key, parts)` 时才留），新增只给包号的回调 `onCompleted(key, pnum)`；留在内存里的报文合计设上限（默认 64 MB，`Assembler.setMaxBytes`），超了把最老的组按超时处理并计数 `hj212.split.evicted`；超时清理只看队头。
+- 组包器逐包交出时只记包号、不留报文（监听器覆盖了 `GroupListener.onComplete(key, parts)` 时才留），新增只给包号的回调 `onCompleted(key, pnum)`；留在内存里的报文合计设上限（默认 64 MB，`Assembler.setMaxBytes`），超了把最老的组按超时处理并计数 `hj212.split.evicted`；超时清理只看队头；
+- 已有会话的连接上联网激活：赋码中的新 MN 回 9011 / 9012 时允许换号（旧会话下线、按新 MN 上线）；赋码没成功时撤掉为激活建的会话，同一条连接可以再赋别的 MN。
 
 #### 标为过时（保留旧语义，下一个大版本删除）
 
