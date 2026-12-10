@@ -16,6 +16,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.MessageToByteEncoder;
 import io.netty.handler.codec.MessageToMessageDecoder;
+import io.netty.util.AttributeKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -334,6 +335,22 @@ public final class Hj212Codecs {
 
         private static void drop(ChannelHandlerContext ctx, ByteBuf frame, String reason) {
             CodecStats.increment("hj212.drop");
+            // 坏帧可以被一直刷：每条连接每分钟只逐条记前几帧，其余下一分钟汇总一条
+            DropLog dl = ctx.channel().attr(DROP_LOG).get();
+            if (dl == null) {
+                DropLog created = new DropLog();
+                dl = ctx.channel().attr(DROP_LOG).setIfAbsent(created);
+                if (dl == null) {
+                    dl = created;
+                }
+            }
+            long previouslySuppressed = dl.next(System.currentTimeMillis());
+            if (previouslySuppressed < 0) {
+                return;
+            }
+            if (previouslySuppressed > 0) {
+                log.warn("{} 上一分钟另有 {} 帧被丢弃，没有逐条记录（计数见 hj212.drop）", ctx.channel(), previouslySuppressed);
+            }
             // 212 是文本协议，日志里直接打印文本比十六进制好读
             String text = frame.toString(StandardCharsets.UTF_8).trim();
             log.warn("{} 丢弃一帧：{}，内容：{}", ctx.channel(), reason,
@@ -376,4 +393,40 @@ public final class Hj212Codecs {
     }
 
     private static final RateLimitedLog OVERSIZE_LOG = new RateLimitedLog(log, 5000);
+
+    private static final AttributeKey<DropLog> DROP_LOG = AttributeKey.valueOf("hj212.dropLog");
+
+    /**
+     * 一条连接上丢帧日志的限频：每个时间窗只逐条记前 {@link #MAX_PER_WINDOW} 帧，其余只计数，
+     * 下一个窗口第一次丢帧时把上个窗口没记的数目报出来
+     */
+    static final class DropLog {
+        static final long WINDOW_MILLIS = 60_000;
+        static final int MAX_PER_WINDOW = 5;
+
+        private boolean started;
+        private long windowStart;
+        private int logged;
+        private long suppressed;
+
+        /**
+         * @return -1 表示这一帧不记日志；否则可以记，返回值是上个窗口没记的帧数（0 表示没有）
+         */
+        synchronized long next(long now) {
+            if (!started || now - windowStart >= WINDOW_MILLIS) {
+                long previous = suppressed;
+                started = true;
+                windowStart = now;
+                logged = 1;
+                suppressed = 0;
+                return previous;
+            }
+            if (logged < MAX_PER_WINDOW) {
+                logged++;
+                return 0;
+            }
+            suppressed++;
+            return -1;
+        }
+    }
 }
