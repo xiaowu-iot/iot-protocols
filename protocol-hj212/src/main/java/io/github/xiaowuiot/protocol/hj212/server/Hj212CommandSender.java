@@ -357,12 +357,26 @@ public class Hj212CommandSender {
      * @return true 表示是请求的回复
      */
     public boolean onPacket(Hj212Packet p) {
+        return onPacket(p, null);
+    }
+
+    /**
+     * 同 {@link #onPacket(Hj212Packet)}，另外要求回包来自请求发出的那条连接。
+     * 同一个 MN 可能有多条连接（或者有人知道 MN 和密码另开一条），QN 又是可以猜的时间戳：
+     * 不看连接的话，别的连接发一条 9011 / 9012 就能替现场机"确认"命令，激活时还能把新 MN 的执行结果抢走
+     *
+     * @param from 报文来自哪条连接，null 表示不检查
+     */
+    public boolean onPacket(Hj212Packet p, Channel from) {
         if (p.getCn() == null || p.getMn() == null) {
             return false;
         }
         Pending pd = pending.get(key(p.getMn(), p.getQn()));
+        if (pd != null && from != null && pd.channel != from) {
+            pd = null;
+        }
         if (pd == null) {
-            pd = attribute(p);
+            pd = attribute(p, from);
         }
         if (pd == null) {
             return false;
@@ -436,13 +450,14 @@ public class Hj212CommandSender {
     /**
      * 新 QN 的回包找请求，规则见 {@link #onPacket(Hj212Packet)}
      */
-    private Pending attribute(Hj212Packet p) {
+    private Pending attribute(Hj212Packet p, Channel from) {
         if (p.getCn().startsWith("90")) {
             return null;
         }
         List<Pending> candidates = new ArrayList<>();
         for (Pending pd : pending.values()) {
-            if (pd.ready && !pd.future.isDone() && pd.request.getCn().equals(p.getCn()) && pd.request.getMn().equals(p.getMn())) {
+            if (pd.ready && !pd.future.isDone() && pd.request.getCn().equals(p.getCn()) && pd.request.getMn().equals(p.getMn())
+                    && (from == null || pd.channel == from)) {
                 Hj212Commands.Spec spec = Hj212Commands.spec(pd.request.getCn(), pd.request.version());
                 if (spec == null || spec.replyStyle != Hj212Commands.ReplyStyle.NONE) {
                     candidates.add(pd);
@@ -504,7 +519,26 @@ public class Hj212CommandSender {
      */
     void registerActivation(Hj212Activation a) {
         activations.put(activationKey(a.channel(), a.hardwareSn()), a);
+        // 1001 不校验密码，一条连接换着硬件序号一直发的话待激活表会无限增长：每条连接只留最近几条
+        List<Map.Entry<String, Hj212Activation>> older = new ArrayList<>();
+        for (Map.Entry<String, Hj212Activation> e : activations.entrySet()) {
+            if (e.getValue() != a && e.getValue().channel() == a.channel()) {
+                older.add(e);
+            }
+        }
+        int excess = older.size() + 1 - MAX_ACTIVATIONS_PER_CHANNEL;
+        if (excess > 0) {
+            older.sort((x, y) -> Long.compare(x.getValue().receivedAt(), y.getValue().receivedAt()));
+            for (int i = 0; i < excess; i++) {
+                activations.remove(older.get(i).getKey(), older.get(i).getValue());
+            }
+        }
     }
+
+    /**
+     * 一条连接上最多留几条待激活记录。正常一条连接就是一台数采仪、一个硬件序号
+     */
+    static final int MAX_ACTIVATIONS_PER_CHANNEL = 4;
 
     /**
      * 连接断开：这条连接上的待激活记录清掉

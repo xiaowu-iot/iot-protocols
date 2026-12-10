@@ -316,7 +316,7 @@ public class Hj212Server {
          * @param ack 还没回、要在处理之后回的应答，null 表示不用回或者已经回过了
          */
         private void deliver(ChannelHandlerContext ctx, Session session, Hj212Packet p, String ack) {
-            if (commandSender.onPacket(p)) {
+            if (commandSender.onPacket(p, ctx.channel())) {
                 if (!deliveredWhenRequested(p.getCn())) {
                     // 9011 / 9012 / 9013，以及参数命令的返回数据（比如 1011 的现场机时间）：交给等待方就够了。
                     // 要求应答的照样回

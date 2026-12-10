@@ -152,6 +152,50 @@ class ActivationTest {
         assertEquals(1, h.sender.pendingActivations().size());
     }
 
+    /**
+     * 别的连接用新 MN 冒充回 9011 / 9012（QN 是时间戳，猜得到）：不算激活结果，真设备照常完成激活
+     */
+    @Test
+    void forgedRepliesFromAnotherConnectionAreIgnored() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        h.readData();
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(SN, NEW_MN);
+        h.readData();
+
+        EmbeddedChannel other = DialogHarness.channel(h.handler);
+        other.writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(table("C.3").get(1).norm.replace("QnRtn=1", "QnRtn=2")),
+                StandardCharsets.UTF_8));
+        other.writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(table("C.3").get(2).norm), StandardCharsets.UTF_8));
+        assertFalse(f.isDone());
+        assertTrue(r.activated.isEmpty());
+        assertTrue(r.failed.isEmpty());
+
+        h.inject(table("C.3").get(1));
+        h.inject(table("C.3").get(2));
+        assertTrue(f.get().isSuccess());
+        assertEquals(Arrays.asList(NEW_MN + "/" + SN), r.activated);
+        assertTrue(h.sessions.get(NEW_MN).getChannel() == h.ch);
+    }
+
+    /**
+     * 一条连接换着硬件序号一直发 1001：待激活表只留最近几条
+     */
+    @Test
+    void pendingActivationsPerConnectionAreCapped() {
+        DialogHarness h = harness(new Recorder());
+        String last = null;
+        for (int i = 0; i < 20; i++) {
+            last = String.format("6970000000001ABCDEFG%04d", i);
+            h.inject(table("C.2").get(0).norm.replace(SN, last));
+            h.readData();
+        }
+        assertEquals(4, h.sender.pendingActivations().size());
+        String newest = last;
+        assertTrue(h.sender.pendingActivations().stream().anyMatch(a -> newest.equals(a.hardwareSn())));
+    }
+
     @Test
     void rejectedByDevice() throws Exception {
         Recorder r = new Recorder();
