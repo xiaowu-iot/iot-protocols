@@ -101,6 +101,32 @@ class CryptoPolicyTest {
         assertNull(decode(lookup(KeyLookup.Mode.REQUIRED, OLD_KEY), Hj212Codecs.PlaintextPolicy.REJECT, frameEncrypted(DATA_2011, KEY)));
     }
 
+    /**
+     * 密钥不对、CP 末尾不满 16 字节的部分是明文：附录 A 的 CRC 主要由末尾几个字节决定，错密钥解出来的乱码 CRC 也能对上。
+     * 解出来的内容像密文（控制字符、非法 UTF-8）就算这把密钥不对，不能把乱码当数据交出去
+     */
+    @Test
+    void wrongKeyWithPlaintextTailIsNotAccepted() {
+        String data = "QN=20240601085857223;ST=31;CN=2011;PW=123456;MN=" + MN + ";Flag=9;CP=&&DataTime=20240601085857;"
+                + "a21026-Rtd=27.80,a21026-Flag=N;a19001-Rtd=9.72,a19001-Flag=N&&";
+        byte[] right = Hj212Crypto.key("1234567890abcdef");
+        byte[] stale = Hj212Crypto.key("abcdefghijklmnop");
+        byte[] plain = data.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] wrong = Hj212Crypto.decrypt(Hj212Crypto.encrypt(plain, right), stale);
+        // 前提：这一对密钥下，错密钥解出来的乱码 CRC 和明文一样（CRC 每一步只带着上一步的高 8 位往下走，末尾相同的几个字节很容易让两条链合拢）
+        assertEquals(io.github.xiaowuiot.protocol.codec.util.Checksums.crc16Hj212(plain),
+                io.github.xiaowuiot.protocol.codec.util.Checksums.crc16Hj212(wrong));
+        assertNull(decode(lookup(KeyLookup.Mode.REQUIRED, stale), Hj212Codecs.PlaintextPolicy.REJECT,
+                frameEncrypted(data, right)));
+        assertNull(decode(lookup(KeyLookup.Mode.OPTIONAL, stale), Hj212Codecs.PlaintextPolicy.REJECT,
+                frameEncrypted(data, right)));
+        // 过渡期新旧两把：错的那把排在前面也不误用，用对的那把解开
+        Hj212Packet p = decode(lookup(KeyLookup.Mode.REQUIRED, stale, right), Hj212Codecs.PlaintextPolicy.REJECT,
+                frameEncrypted(data, right));
+        assertNotNull(p);
+        assertEquals("27.80", p.getFactors().get("a21026").get("Rtd"));
+    }
+
     @Test
     void optionalAcceptsBoth() {
         KeyLookup keys = lookup(KeyLookup.Mode.OPTIONAL, KEY);

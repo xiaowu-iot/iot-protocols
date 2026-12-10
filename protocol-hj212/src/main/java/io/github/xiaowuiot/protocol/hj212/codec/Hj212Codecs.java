@@ -305,7 +305,11 @@ public final class Hj212Codecs {
                     if (d != null) {
                         return d;
                     }
-                    return crcOk ? Resolved.plain(data) : Resolved.drop(crcFail + "，用这台设备的密钥也解不开");
+                    if (crcOk && !Hj212Crypto.looksLikeCiphertext(data)) {
+                        return Resolved.plain(data);
+                    }
+                    // 像密文、哪把密钥都解不开：明文 CRC 碰巧对上也不能当明文收（CRC 主要由末尾几个字节决定）
+                    return Resolved.drop(crcOk ? "像密文，用这台设备的密钥都解不开" : crcFail + "，用这台设备的密钥也解不开");
                 }
             }
         }
@@ -322,7 +326,9 @@ public final class Hj212Codecs {
                 byte[] key = list.get(i);
                 try {
                     byte[] plain = Hj212Crypto.decrypt(data, key);
-                    if (Checksums.crc16Hj212(plain) == expectedCrc) {
+                    // CRC 主要由末尾几个字节决定，CP 末尾不满一组的明文没被加密，错密钥解出的乱码 CRC 也可能对上：
+                    // 解出来的还像密文，就是这把密钥不对
+                    if (Checksums.crc16Hj212(plain) == expectedCrc && !Hj212Crypto.looksLikeCiphertext(plain)) {
                         keys.onDecrypted(mn, i);
                         return new Resolved(plain, key, null, null);
                     }
