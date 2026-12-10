@@ -30,7 +30,13 @@ import java.util.function.Supplier;
  * 212 接入服务。
  * <p>
  * 和 808 最大的区别：<b>212 没有注册、鉴权这一步</b>，数采仪连上来直接发数据，每条数据里都带着 MN 和密码 PW。
- * 所以收到第一条合法的数据时创建会话，密码不对的数据直接丢弃。
+ * 所以收到第一条合法的数据时创建会话，密码不对的数据直接丢弃。2025 版没激活的数采仪 MN 为空，不建会话，
+ * 走 1001 / 1002 联网激活（{@link Hj212ActivationHandler}）。
+ * <ul>
+ *     <li>自动应答按 {@link Hj212Commands#ackFor}：只看 Flag 的应答位，通知类回 9013、上传和数据响应回 9014</li>
+ *     <li>分包默认逐包交给 Listener（{@link Builder#splitMode}），每包单独应答；定时清理超时没收齐的组</li>
+ *     <li>平台提取回来的数据按 {@link Hj212CommandSender#onPacket} 的规则归属，标 requested 后同样交给 Listener</li>
+ * </ul>
  */
 public class Hj212Server {
 
