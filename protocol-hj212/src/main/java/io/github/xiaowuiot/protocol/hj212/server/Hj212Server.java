@@ -20,6 +20,9 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 
@@ -39,6 +42,9 @@ public class Hj212Server {
     private final SessionManager sessions;
     private final TcpServer server;
     private final Hj212CommandSender commandSender;
+    private final Handler handler;
+    private final long splitSweepMillis;
+    private volatile ScheduledExecutorService sweeper;
 
     private Hj212Server(Builder b) {
         this.sessions = b.sessions != null ? b.sessions : new SessionManager();
@@ -47,10 +53,12 @@ public class Hj212Server {
         if (b.clock != null) {
             commandSender.setClock(b.clock);
         }
+        this.splitSweepMillis = b.splitSweepMillis;
         Handler handler = new Handler(sessions, b.passwordChecker, b.listener, commandSender, b.autoTimeSync);
         handler.setLockIdentity(b.lockIdentity);
         handler.setAckPolicy(b.ackPolicy);
-        handler.setSplitMode(b.splitMode, b.splitListener);
+        handler.setSplitMode(b.splitMode, b.splitListener, b.splitTimeoutMillis);
+        this.handler = handler;
         handler.setUnactivatedPolicy(b.unactivatedPolicy);
         commandSender.setActivationHandler(b.activation);
         this.server = new TcpServer("212 接入服务", PROTOCOL, b.port, b.idleSeconds, b.workerThreads,
@@ -67,9 +75,30 @@ public class Hj212Server {
 
     public void start() throws InterruptedException {
         server.start();
+        if (splitSweepMillis > 0) {
+            // 组包器只在下一个分包到达时顺带检查超时；设备不再发分包的话，缺包回调就一直等不到，所以定时清理
+            ScheduledExecutorService s = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "hj212-split-sweep");
+                t.setDaemon(true);
+                return t;
+            });
+            s.scheduleWithFixedDelay(() -> {
+                try {
+                    handler.getAssembler().sweep();
+                } catch (RuntimeException e) {
+                    log.warn("清理超时分包失败", e);
+                }
+            }, splitSweepMillis, splitSweepMillis, TimeUnit.MILLISECONDS);
+            sweeper = s;
+        }
     }
 
     public void stop() {
+        ScheduledExecutorService s = sweeper;
+        if (s != null) {
+            s.shutdownNow();
+            sweeper = null;
+        }
         server.stop();
     }
 
@@ -340,7 +369,14 @@ public class Hj212Server {
          * 分包交出方式，默认 {@link Hj212Split.SplitMode#PASS_THROUGH} 逐包交出；listener 可以为 null
          */
         public void setSplitMode(Hj212Split.SplitMode mode, Hj212Split.GroupListener listener) {
-            Hj212Split.Assembler a = new Hj212Split.Assembler(60_000, mode);
+            setSplitMode(mode, listener, 60_000);
+        }
+
+        /**
+         * @param timeoutMillis 分包超过多久没收齐算超时
+         */
+        public void setSplitMode(Hj212Split.SplitMode mode, Hj212Split.GroupListener listener, long timeoutMillis) {
+            Hj212Split.Assembler a = new Hj212Split.Assembler(timeoutMillis, mode);
             a.setListener(listener);
             this.assembler = a;
         }
@@ -428,6 +464,24 @@ public class Hj212Server {
         private AckPolicy ackPolicy = AckPolicy.STANDARD;
         private Hj212Split.SplitMode splitMode = Hj212Split.SplitMode.PASS_THROUGH;
         private Hj212Split.GroupListener splitListener;
+        private long splitTimeoutMillis = 60_000;
+        private long splitSweepMillis = 10_000;
+
+        /**
+         * 分包超过多久没收齐算超时（回调 GroupListener.onTimeout），默认 60 秒
+         */
+        public Builder splitTimeout(long millis) {
+            this.splitTimeoutMillis = millis;
+            return this;
+        }
+
+        /**
+         * 定时清理超时分包的间隔，默认 10 秒；0 表示不定时清理，只在下一个分包到达时顺带检查
+         */
+        public Builder splitSweepInterval(long millis) {
+            this.splitSweepMillis = millis;
+            return this;
+        }
         private Supplier<LocalDateTime> clock;
         private Hj212ActivationHandler activation;
         private UnactivatedPolicy unactivatedPolicy = UnactivatedPolicy.DROP;

@@ -168,6 +168,37 @@ class SplitTest {
         assertEquals("20160801085857535", AckMatrixTest.read(ch).getQn());
     }
 
+    /**
+     * 服务端定时清理：缺包之后设备不再发分包，也能按时收到超时回调
+     */
+    @Test
+    void serverSweepsTimedOutGroups() throws Exception {
+        int port;
+        try (java.net.ServerSocket s = new java.net.ServerSocket(0)) {
+            port = s.getLocalPort();
+        }
+        java.util.concurrent.CountDownLatch timedOut = new java.util.concurrent.CountDownLatch(1);
+        List<String> missing = new java.util.concurrent.CopyOnWriteArrayList<>();
+        Hj212Server server = Hj212Server.builder().port(port).splitTimeout(200).splitSweepInterval(50)
+                .splitListener(new Hj212Split.GroupListener() {
+                    @Override
+                    public void onTimeout(String key, int pnum, Set<Integer> missingPnos) {
+                        missing.add(pnum + ":" + missingPnos);
+                        timedOut.countDown();
+                    }
+                }).build();
+        server.start();
+        try (java.net.Socket socket = new java.net.Socket("127.0.0.1", port)) {
+            String part = LenientParseTest.row("2025", "C.57", 3).norm;
+            socket.getOutputStream().write(Hj212Format.frame(part).getBytes(StandardCharsets.UTF_8));
+            socket.getOutputStream().flush();
+            assertTrue(timedOut.await(5, java.util.concurrent.TimeUnit.SECONDS), "没有收到超时回调");
+            assertEquals(Collections.singletonList("2:[2]"), missing);
+        } finally {
+            server.stop();
+        }
+    }
+
     // ===== 发送侧分包 =====
 
     private static Hj212Packet big(int factors, String value) {
