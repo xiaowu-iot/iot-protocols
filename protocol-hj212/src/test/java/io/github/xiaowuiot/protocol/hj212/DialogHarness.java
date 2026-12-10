@@ -35,6 +35,14 @@ final class DialogHarness {
     }
 
     DialogHarness(boolean autoTimeSync) {
+        this(autoTimeSync, null);
+    }
+
+    /**
+     * @param keys 平台的密钥登记，null 表示不支持加密
+     */
+    DialogHarness(boolean autoTimeSync, Hj212Codecs.KeyLookup keys) {
+        sender.setKeys(keys);
         sender.setQnGenerator(() -> {
             String q = nextQn;
             nextQn = null;
@@ -45,15 +53,19 @@ final class DialogHarness {
             received.add(p);
             return CompletableFuture.completedFuture(null);
         }, sender, autoTimeSync);
-        ch = channel(handler);
+        ch = channel(handler, keys);
         ch.freezeTime();
     }
 
     static EmbeddedChannel channel(Hj212Server.Handler handler) {
+        return channel(handler, null);
+    }
+
+    static EmbeddedChannel channel(Hj212Server.Handler handler, Hj212Codecs.KeyLookup keys) {
         return new EmbeddedChannel(new ChannelInitializer<EmbeddedChannel>() {
             @Override
             protected void initChannel(EmbeddedChannel c) {
-                Hj212Codecs.addTo(c.pipeline());
+                Hj212Codecs.addTo(c.pipeline(), keys);
                 c.pipeline().addLast(handler);
             }
         });
@@ -85,6 +97,23 @@ final class DialogHarness {
         }
         nextQn = r.getQn();
         return sender.send(req);
+    }
+
+    void inject(byte[] frame) {
+        ch.writeInbound(Unpooled.wrappedBuffer(frame));
+    }
+
+    /**
+     * 平台发出的下一帧，原样字节；没有返回 null
+     */
+    byte[] readWire() {
+        ByteBuf buf = ch.readOutbound();
+        if (buf == null) {
+            return null;
+        }
+        byte[] b = io.netty.buffer.ByteBufUtil.getBytes(buf);
+        buf.release();
+        return b;
     }
 
     void inject(String data) {
