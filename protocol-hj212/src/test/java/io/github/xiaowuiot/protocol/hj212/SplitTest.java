@@ -135,6 +135,145 @@ class SplitTest {
         assertTrue(p.hasAnomaly(Hj212Anomaly.Type.SPLIT_WITHOUT_DATATIME));
     }
 
+    private static Hj212Packet part(String mn, String dataTime, int pnum, int pno, int padding) {
+        StringBuilder v = new StringBuilder();
+        for (int i = 0; i < padding; i++) {
+            v.append('9');
+        }
+        return new Hj212Packet().setQn("20240601080000" + String.format("%03d", pno)).setSt("32").setCn("2061")
+                .setPw("1").setMn(mn).setFlag(11).setPnum(pnum).setPno(pno).putParam("DataTime", dataTime)
+                .putFactor("w0" + pno, "Avg", v.toString());
+    }
+
+    /**
+     * 逐包交出、监听器只要"收齐没有"：组包器只记包号，不留报文
+     */
+    @Test
+    void passThroughKeepsOnlyPartNumbers() {
+        Hj212Split.Assembler a = new Hj212Split.Assembler(60_000, Hj212Split.SplitMode.PASS_THROUGH);
+        List<String> completed = new ArrayList<>();
+        a.setListener(new Hj212Split.GroupListener() {
+            @Override
+            public void onCompleted(String key, int pnum) {
+                completed.add(key + "#" + pnum);
+            }
+        });
+        for (int g = 0; g < 100; g++) {
+            a.offer(part("MN" + g, "20240601080000", 3, 1, 5000));
+            a.offer(part("MN" + g, "20240601080000", 3, 2, 5000));
+        }
+        assertEquals(100, a.pending());
+        assertEquals(0, a.bytes());
+        a.offer(part("MN0", "20240601080000", 3, 2, 5000));
+        assertTrue(completed.isEmpty());
+        a.offer(part("MN0", "20240601080000", 3, 3, 5000));
+        assertEquals(Collections.singletonList("MN0/2061/3/20240601080000#3"), completed);
+        assertEquals(99, a.pending());
+    }
+
+    /**
+     * 监听器要各包（覆盖了旧回调）时照旧留报文、收齐交出，两个回调都有
+     */
+    @Test
+    void passThroughKeepsPartsWhenListenerWantsThem() {
+        Hj212Split.Assembler a = new Hj212Split.Assembler(60_000, Hj212Split.SplitMode.PASS_THROUGH);
+        List<String> events = new ArrayList<>();
+        a.setListener(new Hj212Split.GroupListener() {
+            @Override
+            public void onComplete(String key, List<Hj212Packet> parts) {
+                events.add("parts:" + parts.size());
+            }
+
+            @Override
+            public void onCompleted(String key, int pnum) {
+                events.add("done:" + pnum);
+            }
+        });
+        a.offer(part("M", "20240601080000", 2, 1, 10));
+        assertTrue(a.bytes() > 0);
+        a.offer(part("M", "20240601080000", 2, 2, 10));
+        assertEquals(Arrays.asList("parts:2", "done:2"), events);
+        assertEquals(0, a.bytes());
+    }
+
+    /**
+     * 留在内存里的报文超过字节上限：最老的组按超时处理（缺的包号报出来），计数
+     */
+    @Test
+    void byteLimitEvictsOldestGroup() {
+        Hj212Split.Assembler a = new Hj212Split.Assembler(60_000, Hj212Split.SplitMode.MERGE);
+        List<String> timeouts = new ArrayList<>();
+        a.setListener(new Hj212Split.GroupListener() {
+            @Override
+            public void onTimeout(String key, int pnum, Set<Integer> missingPnos) {
+                timeouts.add(key + ":" + missingPnos);
+            }
+        });
+        long one = Hj212Split.Assembler.sizeOf(part("A", "20240601080000", 3, 1, 4000));
+        a.setMaxBytes(one * 3 + one / 2);
+        a.offer(part("A", "20240601080000", 3, 1, 4000));
+        a.offer(part("B", "20240601080000", 3, 1, 4000));
+        a.offer(part("C", "20240601080000", 3, 1, 4000));
+        assertTrue(timeouts.isEmpty());
+        a.offer(part("C", "20240601080000", 3, 2, 4000));
+        assertEquals(Collections.singletonList("A/2061/3/20240601080000:[2, 3]"), timeouts);
+        assertEquals(1, a.evicted());
+        assertEquals(2, a.pending());
+        assertTrue(a.bytes() <= one * 3 + one / 2);
+    }
+
+    /**
+     * 一台设备最多同时拼 8 组：第 9 组挤掉它自己最老的一组，别的设备不受影响
+     */
+    @Test
+    void perDeviceGroupLimit() {
+        Hj212Split.Assembler a = new Hj212Split.Assembler(60_000, Hj212Split.SplitMode.PASS_THROUGH);
+        List<String> timeouts = new ArrayList<>();
+        a.setListener(new Hj212Split.GroupListener() {
+            @Override
+            public void onTimeout(String key, int pnum, Set<Integer> missingPnos) {
+                timeouts.add(key);
+            }
+        });
+        a.offer(part("OTHER", "20240601075900", 2, 1, 1));
+        for (int i = 0; i < 9; i++) {
+            a.offer(part("M", "202406010800" + String.format("%02d", i), 2, 1, 1));
+        }
+        assertEquals(Collections.singletonList("M/2061/2/20240601080000"), timeouts);
+        assertEquals(9, a.pending());
+        assertEquals(1, a.evicted());
+    }
+
+    /**
+     * 超时清理按创建先后从队头看，遇到没超时的就停；先超时的先回调
+     */
+    @Test
+    void sweepStopsAtFirstFreshGroup() {
+        AtomicLong now = new AtomicLong(0);
+        Hj212Split.Assembler a = new Hj212Split.Assembler(60_000, Hj212Split.SplitMode.PASS_THROUGH);
+        a.setClock(now::get);
+        List<String> timeouts = new ArrayList<>();
+        a.setListener(new Hj212Split.GroupListener() {
+            @Override
+            public void onTimeout(String key, int pnum, Set<Integer> missingPnos) {
+                timeouts.add(key.split("/")[0]);
+            }
+        });
+        a.offer(part("A", "20240601080000", 2, 1, 1));
+        now.set(20_000);
+        a.offer(part("B", "20240601080000", 2, 1, 1));
+        now.set(40_000);
+        a.offer(part("C", "20240601080000", 2, 1, 1));
+        now.set(70_000);
+        a.sweep();
+        assertEquals(Collections.singletonList("A"), timeouts);
+        now.set(90_001);
+        a.sweep();
+        assertEquals(Arrays.asList("A", "B"), timeouts);
+        assertEquals(1, a.pending());
+        assertEquals(0, a.evicted());
+    }
+
     /**
      * 平台默认逐包交给业务处理，每包单独回 9014（2017 C.50 以前要凑齐才交）
      */

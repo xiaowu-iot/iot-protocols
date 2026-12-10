@@ -1,13 +1,17 @@
 package io.github.xiaowuiot.protocol.hj212;
 
+import io.github.xiaowuiot.protocol.codec.stats.CodecStats;
+
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -243,14 +247,24 @@ public final class Hj212Split {
         return data.getBytes(StandardCharsets.UTF_8).length;
     }
 
+
     /**
      * 组包进度回调
      */
     public interface GroupListener {
         /**
-         * 一组收齐了，parts 按 PNO 排好
+         * 一组收齐了，parts 按 PNO 排好。
+         * <p>
+         * 逐包交出（{@link SplitMode#PASS_THROUGH}）时，组包器只有在监听器覆盖了这个方法时才把各包留在内存里；
+         * 只关心"收齐没有"的话覆盖 {@link #onCompleted(String, int)}，内存只占包号
          */
         default void onComplete(String key, List<Hj212Packet> parts) {
+        }
+
+        /**
+         * 一组收齐了（两种交出方式都回调），只给组键和总包数，不需要组包器保留各包
+         */
+        default void onCompleted(String key, int pnum) {
         }
 
         /**
@@ -272,7 +286,16 @@ public final class Hj212Split {
 
     /**
      * 组包：同一组（{@link #groupKey}）的分包，按 {@link SplitMode} 逐包交出或者收齐合并。
-     * 每台设备、每次交互一个缓冲，超过 timeoutMillis 没收齐的丢弃并回调 {@link GroupListener#onTimeout}
+     * 每台设备、每次交互一个缓冲，超过 timeoutMillis 没收齐的丢弃并回调 {@link GroupListener#onTimeout}。
+     * <p>
+     * 内存上限：
+     * <ul>
+     *     <li>逐包交出时默认只记收到了哪些包号，不留报文（监听器覆盖了 {@link GroupListener#onComplete(String, List)} 时才留）</li>
+     *     <li>留在内存里的报文合计不超过 {@link #setMaxBytes 字节上限}（默认 {@value #DEFAULT_MAX_BYTES} 字节），
+     *     超了把最老的组按超时处理，计数 {@code hj212.split.evicted}</li>
+     *     <li>每台设备最多 8 组、全部设备最多 1 万组，超了同样挤掉最老的</li>
+     * </ul>
+     * 组按创建先后排队，清理超时只看队头，不遍历全部组。
      */
     public static final class Assembler {
         /** 总包数上限：历史数据一次也就几十包，离谱的 PNUM 直接当坏数据 */
@@ -280,23 +303,39 @@ public final class Hj212Split {
         /** 一台设备同时在拼的组数、所有设备加起来的组数：每换一个 DataTime 就是一个新组，不限的话能被刷爆 */
         private static final int MAX_GROUPS_PER_MN = 8;
         private static final int MAX_GROUPS = 10000;
+        /** 留在内存里的报文合计上限，默认 64 MB */
+        public static final long DEFAULT_MAX_BYTES = 64L * 1024 * 1024;
+        /** 挤掉、清理未收齐的组时计数用的键（{@link io.github.xiaowuiot.protocol.codec.stats.CodecStats}） */
+        public static final String EVICTED_COUNTER = "hj212.split.evicted";
 
         private final long timeoutMillis;
         private final SplitMode mode;
+        /** 按创建先后排列（LinkedHashMap 的插入顺序），队头最老 */
         private final Map<String, Group> groups = new LinkedHashMap<>();
+        /** 每台设备的组键，按创建先后 */
+        private final Map<String, ArrayDeque<String>> keysByMn = new HashMap<>();
         private volatile GroupListener listener;
+        private volatile boolean retainParts;
         private LongSupplier clock = System::currentTimeMillis;
+        private long maxBytes = DEFAULT_MAX_BYTES;
+        private long bytes;
+        private long evicted;
 
         private static final class Group {
             final long createdAt;
             final String mn;
             final int pnum;
-            final TreeMap<Integer, Hj212Packet> parts = new TreeMap<>();
+            final BitSet received;
+            /** 只在需要交出各包（合并、监听器要各包）时才留报文，否则为 null */
+            final TreeMap<Integer, Hj212Packet> parts;
+            long bytes;
 
-            Group(long createdAt, String mn, int pnum) {
+            Group(long createdAt, String mn, int pnum, boolean retain) {
                 this.createdAt = createdAt;
                 this.mn = mn;
                 this.pnum = pnum;
+                this.received = new BitSet(pnum + 1);
+                this.parts = retain ? new TreeMap<>() : null;
             }
         }
 
@@ -310,6 +349,7 @@ public final class Hj212Split {
         public Assembler(long timeoutMillis, SplitMode mode) {
             this.timeoutMillis = timeoutMillis;
             this.mode = mode;
+            this.retainParts = mode == SplitMode.MERGE;
         }
 
         public SplitMode mode() {
@@ -318,10 +358,47 @@ public final class Hj212Split {
 
         public void setListener(GroupListener listener) {
             this.listener = listener;
+            this.retainParts = mode == SplitMode.MERGE || wantsParts(listener);
+        }
+
+        /**
+         * 留在内存里的报文合计上限（字节，按报文内容估算），超了把最老的组按超时处理。默认 {@value #DEFAULT_MAX_BYTES}
+         */
+        public synchronized void setMaxBytes(long maxBytes) {
+            this.maxBytes = Math.max(1, maxBytes);
+        }
+
+        /**
+         * 现在留在内存里的报文估算字节数
+         */
+        public synchronized long bytes() {
+            return bytes;
+        }
+
+        /**
+         * 因为缓冲满、超时以外的原因被挤掉的组数（累计）
+         */
+        public synchronized long evicted() {
+            return evicted;
         }
 
         void setClock(LongSupplier clock) {
             this.clock = clock;
+        }
+
+        /**
+         * 监听器有没有覆盖要各包的回调：没覆盖的话逐包交出时不用留报文
+         */
+        private static boolean wantsParts(GroupListener l) {
+            if (l == null) {
+                return false;
+            }
+            try {
+                return l.getClass().getMethod("onComplete", String.class, List.class).getDeclaringClass()
+                        != GroupListener.class;
+            } catch (NoSuchMethodException e) {
+                return true;
+            }
         }
 
         /**
@@ -366,21 +443,41 @@ public final class Hj212Split {
             Group g = groups.get(key);
             if (g == null) {
                 evictIfFull(p.getMn());
-                g = new Group(clock.getAsLong(), p.getMn(), pnum);
+                g = new Group(clock.getAsLong(), p.getMn(), pnum, merge || retainParts);
                 groups.put(key, g);
+                keysByMn.computeIfAbsent(p.getMn(), k -> new ArrayDeque<>()).addLast(key);
             }
             // 现场机没收到 9014 会重发同一包：同一个 PNO 只算一次
-            g.parts.put(pno, p);
-            if (g.parts.size() < pnum) {
+            g.received.set(pno);
+            if (g.parts != null) {
+                Hj212Packet old = g.parts.put(pno, p);
+                long size = sizeOf(p) - (old == null ? 0 : sizeOf(old));
+                g.bytes += size;
+                bytes += size;
+                if (bytes > maxBytes) {
+                    evictForBytes(key);
+                }
+            }
+            if (g.received.cardinality() < pnum) {
                 return merge ? Collections.<Hj212Packet>emptyList() : Collections.singletonList(p);
             }
-            groups.remove(key);
-            List<Hj212Packet> parts = new ArrayList<>(g.parts.values());
+            remove(key, g);
             GroupListener l = listener;
+            List<Hj212Packet> parts = g.parts == null ? null : new ArrayList<>(g.parts.values());
             if (l != null) {
-                l.onComplete(key, parts);
+                if (parts != null) {
+                    l.onComplete(key, parts);
+                }
+                l.onCompleted(key, pnum);
             }
-            return Collections.singletonList(merge ? merge(parts, key) : p);
+            if (!merge) {
+                return Collections.singletonList(p);
+            }
+            if (parts == null) {
+                // 建组时没留报文（逐包交出时中途换了交出方式），没法合并
+                return Collections.emptyList();
+            }
+            return Collections.singletonList(merge(parts, key));
         }
 
         private static Hj212Packet merge(List<Hj212Packet> parts, String key) {
@@ -401,16 +498,38 @@ public final class Hj212Split {
         }
 
         /**
-         * 清理超时没收齐的组，回调 {@link GroupListener#onTimeout}。每次 offer 时会顺带调用，也可以定时调用
+         * 清理超时没收齐的组，回调 {@link GroupListener#onTimeout}。每次 offer 时会顺带调用，也可以定时调用。
+         * 组按创建先后排队，从队头看起，遇到没超时的就停
          */
         public synchronized void sweep() {
             long now = clock.getAsLong();
             Iterator<Map.Entry<String, Group>> it = groups.entrySet().iterator();
             while (it.hasNext()) {
                 Map.Entry<String, Group> e = it.next();
-                if (now - e.getValue().createdAt > timeoutMillis) {
-                    it.remove();
-                    timeout(e.getKey(), e.getValue());
+                if (now - e.getValue().createdAt <= timeoutMillis) {
+                    break;
+                }
+                it.remove();
+                forget(e.getKey(), e.getValue());
+                timeout(e.getKey(), e.getValue());
+            }
+        }
+
+        private void remove(String key, Group g) {
+            groups.remove(key);
+            forget(key, g);
+        }
+
+        /**
+         * 组已经从 groups 里拿掉之后：设备索引和字节数跟着减
+         */
+        private void forget(String key, Group g) {
+            bytes -= g.bytes;
+            ArrayDeque<String> keys = keysByMn.get(g.mn);
+            if (keys != null) {
+                keys.remove(key);
+                if (keys.isEmpty()) {
+                    keysByMn.remove(g.mn);
                 }
             }
         }
@@ -422,31 +541,73 @@ public final class Hj212Split {
             }
             Set<Integer> missing = new TreeSet<>();
             for (int i = 1; i <= g.pnum; i++) {
-                if (!g.parts.containsKey(i)) {
+                if (!g.received.get(i)) {
                     missing.add(i);
                 }
             }
             l.onTimeout(key, g.pnum, missing);
         }
 
-        private void evictIfFull(String mn) {
-            int sameMn = 0;
-            String oldestOfMn = null;
-            for (Map.Entry<String, Group> e : groups.entrySet()) {
-                if (Objects.equals(e.getValue().mn, mn)) {
-                    if (oldestOfMn == null) {
-                        oldestOfMn = e.getKey();
-                    }
-                    sameMn++;
-                }
+        private void evict(String key) {
+            Group g = groups.remove(key);
+            if (g == null) {
+                return;
             }
-            if (sameMn >= MAX_GROUPS_PER_MN) {
-                timeout(oldestOfMn, groups.remove(oldestOfMn));
+            forget(key, g);
+            evicted++;
+            CodecStats.increment(EVICTED_COUNTER);
+            timeout(key, g);
+        }
+
+        private void evictIfFull(String mn) {
+            ArrayDeque<String> keys = keysByMn.get(mn);
+            if (keys != null && keys.size() >= MAX_GROUPS_PER_MN) {
+                evict(keys.peekFirst());
             }
             if (groups.size() >= MAX_GROUPS) {
-                String oldest = groups.keySet().iterator().next();
-                timeout(oldest, groups.remove(oldest));
+                evict(groups.keySet().iterator().next());
             }
+        }
+
+        /**
+         * 报文合计超过字节上限：从最老的组挤起，正在收的这组留着
+         */
+        private void evictForBytes(String current) {
+            Iterator<String> it = groups.keySet().iterator();
+            while (bytes > maxBytes && it.hasNext()) {
+                String oldest = it.next();
+                if (oldest.equals(current)) {
+                    continue;
+                }
+                Group g = groups.get(oldest);
+                it.remove();
+                forget(oldest, g);
+                evicted++;
+                CodecStats.increment(EVICTED_COUNTER);
+                timeout(oldest, g);
+                it = groups.keySet().iterator();
+            }
+        }
+
+        /**
+         * 一包报文大概占多少内存：按参数和因子字段的字符数估（Java 字符串每字符 1~2 字节，另加对象开销）
+         */
+        static long sizeOf(Hj212Packet p) {
+            long n = 256;
+            for (Map.Entry<String, String> e : p.getParams().entrySet()) {
+                n += 48 + len(e.getKey()) + len(e.getValue());
+            }
+            for (Map.Entry<String, Map<String, String>> f : p.getFactors().entrySet()) {
+                n += 64 + len(f.getKey());
+                for (Map.Entry<String, String> e : f.getValue().entrySet()) {
+                    n += 48 + len(e.getKey()) + len(e.getValue());
+                }
+            }
+            return n;
+        }
+
+        private static int len(String s) {
+            return s == null ? 0 : s.length() * 2;
         }
     }
 }
