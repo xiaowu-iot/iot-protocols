@@ -1,0 +1,274 @@
+package io.github.xiaowuiot.protocol.hj212;
+
+import io.github.xiaowuiot.protocol.codec.session.Session;
+import io.github.xiaowuiot.protocol.hj212.AppendixFixtures.Row;
+import io.github.xiaowuiot.protocol.hj212.server.Hj212Activation;
+import io.github.xiaowuiot.protocol.hj212.server.Hj212ActivationHandler;
+import io.github.xiaowuiot.protocol.hj212.server.Hj212CommandSender;
+import io.github.xiaowuiot.protocol.hj212.server.Hj212Server;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
+import org.junit.jupiter.api.Test;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 2025 版联网激活：1001 上传硬件序号 → 9013 → 1002 设置 MN → 9011 / 9012（附录 C.2、C.3）
+ */
+class ActivationTest {
+
+    static final String SN = "6970000000001ABCDEFG1234";
+    static final String NEW_MN = "010000A8900016F000169DC0";
+
+    private static List<Row> table(String t) {
+        return AppendixFixtures.byTable("2025").get(t);
+    }
+
+    /**
+     * 记下激活处理器收到的回调
+     */
+    static final class Recorder implements Hj212ActivationHandler {
+        final List<Hj212Activation> info = new ArrayList<>();
+        final List<String> activated = new ArrayList<>();
+        final List<String> failed = new ArrayList<>();
+
+        @Override
+        public void onHardwareInfo(Hj212Activation activation) {
+            info.add(activation);
+        }
+
+        @Override
+        public void onActivated(Session session, Hj212Activation activation) {
+            activated.add(session.getDeviceId() + "/" + activation.hardwareSn());
+        }
+
+        @Override
+        public void onActivationFailed(Hj212Activation activation, Hj212CommandSender.Result result, Throwable error) {
+            failed.add(activation.hardwareSn() + "/" + (result != null ? result.toString() : error.getClass().getSimpleName()));
+        }
+    }
+
+    private static DialogHarness harness(Recorder r) {
+        DialogHarness h = new DialogHarness();
+        h.sender.setActivationHandler(r);
+        h.sender.setQnGenerator(() -> "20240601085857223");
+        return h;
+    }
+
+    @Test
+    void fullFlowLikeAppendixC2C3() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        // 9013 和原文一样，MN 为空
+        assertEquals(table("C.2").get(1).norm, h.readData());
+        // 没有建会话
+        assertEquals(0, h.sessions.size());
+        assertEquals(1, r.info.size());
+        Hj212Activation a = r.info.get(0);
+        assertEquals(SN, a.hardwareSn());
+        assertEquals("A800200A8C6D", a.cpuId());
+        assertEquals(Arrays.asList("E86A643C7BBC", "A763742C1AE1"), a.macs());
+        assertEquals(1, h.sender.pendingActivations().size());
+
+        // 赋码：1002 从原连接发出，和原文一样
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(SN, NEW_MN);
+        assertEquals(table("C.3").get(0).norm, h.readData());
+        h.inject(table("C.3").get(1));
+        assertNotNull(h.sessions.get(NEW_MN));
+        h.inject(table("C.3").get(2));
+        assertTrue(f.get().isSuccess());
+        assertEquals(Arrays.asList(NEW_MN + "/" + SN), r.activated);
+        assertTrue(h.sender.pendingActivations().isEmpty());
+        assertTrue(h.received.isEmpty());
+
+        // 激活后同一连接换成第三个 MN：照旧拦下
+        h.inject("QN=20240601090000000;ST=32;CN=2011;PW=123456;MN=010000A8900016F000169DC9;Flag=8;CP=&&DataTime=20240601090000&&");
+        assertTrue(h.received.isEmpty());
+        assertNull(h.sessions.get("010000A8900016F000169DC9"));
+        // 新 MN 的数据照常
+        h.inject("QN=20240601090000001;ST=32;CN=2011;PW=123456;MN=" + NEW_MN + ";Flag=8;CP=&&DataTime=20240601090000&&");
+        assertEquals(1, h.received.size());
+    }
+
+    /**
+     * 两台没激活的数采仪同时在线：以前都以 "" 注册会话，后来的把先来的踢下线
+     */
+    @Test
+    void twoUnactivatedDevicesDoNotKickEachOther() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        EmbeddedChannel second = DialogHarness.channel(h.handler);
+        h.inject(table("C.2").get(0));
+        String other = table("C.2").get(0).norm.replace(SN, "6970000000001ABCDEFG9999");
+        second.writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(other), StandardCharsets.UTF_8));
+        assertTrue(h.ch.isActive());
+        assertTrue(second.isActive());
+        assertEquals(0, h.sessions.size());
+        assertEquals(2, h.sender.pendingActivations().size());
+
+        assertEquals(Hj212Commands.NOTIFY_ACK, h.read().getCn());
+        assertEquals(Hj212Commands.NOTIFY_ACK, read(second).getCn());
+        // 1002 只发给第二台
+        h.sender.activate("6970000000001ABCDEFG9999", "010000A8900016F000169DC2");
+        Hj212Packet set = read(second);
+        assertEquals(Hj212Commands.SET_MN, set.getCn());
+        assertEquals("010000A8900016F000169DC2", set.getMn());
+        assertNull(h.ch.readOutbound());
+    }
+
+    private static Hj212Packet read(EmbeddedChannel ch) {
+        ByteBuf b = ch.readOutbound();
+        if (b == null) {
+            return null;
+        }
+        String frame = b.toString(StandardCharsets.UTF_8);
+        b.release();
+        return Hj212Format.parse(frame.substring(6, frame.length() - 6));
+    }
+
+    @Test
+    void repeated1001UpdatesSameRecord() {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        h.inject(table("C.2").get(0));
+        assertEquals(table("C.2").get(1).norm, h.readData());
+        assertEquals(table("C.2").get(1).norm, h.readData());
+        assertEquals(2, r.info.size());
+        assertEquals(1, h.sender.pendingActivations().size());
+    }
+
+    @Test
+    void rejectedByDevice() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        h.readData();
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(SN, NEW_MN);
+        h.readData();
+        h.inject(table("C.3").get(1).norm.replace("QnRtn=1", "QnRtn=2"));
+        assertFalse(f.get().isSuccess());
+        assertEquals(1, r.failed.size());
+        // 还在待激活表里，可以再试
+        assertEquals(1, h.sender.pendingActivations().size());
+    }
+
+    @Test
+    void execFailed() throws Exception {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        h.readData();
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(SN, NEW_MN);
+        h.readData();
+        h.inject(table("C.3").get(1));
+        h.inject(table("C.3").get(2).norm.replace("ExeRtn=1", "ExeRtn=2"));
+        assertFalse(f.get().isSuccess());
+        assertEquals(1, r.failed.size());
+        assertTrue(r.activated.isEmpty());
+    }
+
+    @Test
+    void timeout() {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.inject(table("C.2").get(0));
+        h.readData();
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(SN, NEW_MN);
+        for (int i = 0; i < 4; i++) {
+            h.advance(10_000);
+        }
+        assertThrows(ExecutionException.class, f::get);
+        assertEquals(Arrays.asList(SN + "/TimeoutException"), r.failed);
+        // 超时后现场机再用新 MN 发数据，不再当激活放行：这条连接没有会话，按普通上线处理
+        assertEquals(1, h.sender.pendingActivations().size());
+    }
+
+    @Test
+    void unknownHardwareSn() {
+        DialogHarness h = harness(new Recorder());
+        assertThrows(ExecutionException.class, () -> h.sender.activate("NO_SUCH", NEW_MN).get());
+    }
+
+    /**
+     * 没激活就上传数据：默认丢弃并不建会话；配成 DELIVER 时交给业务，记 UNACTIVATED_DATA
+     */
+    @Test
+    void unactivatedData() {
+        DialogHarness h = harness(new Recorder());
+        String data = table("C.18").get(0).norm.replace("MN=" + NEW_MN, "MN=");
+        h.inject(data);
+        assertTrue(h.received.isEmpty());
+        assertNull(h.ch.readOutbound());
+        assertEquals(0, h.sessions.size());
+
+        h.handler.setUnactivatedPolicy(Hj212Server.UnactivatedPolicy.DELIVER);
+        h.inject(data);
+        assertEquals(1, h.received.size());
+        assertTrue(h.received.get(0).hasAnomaly(Hj212Anomaly.Type.UNACTIVATED_DATA));
+        assertEquals(Hj212Commands.DATA_ACK, h.read().getCn());
+        assertEquals(0, h.sessions.size());
+    }
+
+    /**
+     * 心跳：回 9013，不建会话
+     */
+    @Test
+    void unactivatedHeartbeat() {
+        DialogHarness h = harness(new Recorder());
+        h.inject(table("C.54").get(0).norm.replace("MN=" + NEW_MN, "MN="));
+        assertEquals(table("C.54").get(1).norm.replace("MN=" + NEW_MN, "MN="), h.readData());
+        assertEquals(0, h.sessions.size());
+    }
+
+    /**
+     * 没配激活处理器：1001 照旧交给业务，会话是临时的（不进会话表），业务层可以自己调用 activate
+     */
+    @Test
+    void withoutHandlerGoesToListener() throws Exception {
+        List<Session> sessions = new ArrayList<>();
+        DialogHarness h = new DialogHarness();
+        Hj212Server.Handler handler = new Hj212Server.Handler(h.sessions, (mn, pw) -> true, (s, p) -> {
+            sessions.add(s);
+            return CompletableFuture.completedFuture(null);
+        }, h.sender, false);
+        EmbeddedChannel ch = DialogHarness.channel(handler);
+        ch.writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(table("C.2").get(0).norm), StandardCharsets.UTF_8));
+        assertEquals(1, sessions.size());
+        assertEquals("", sessions.get(0).getDeviceId());
+        assertEquals(0, h.sessions.size());
+        assertNotNull(ch.readOutbound());
+        h.sender.setQnGenerator(() -> "20240601085857223");
+        CompletableFuture<Hj212CommandSender.Result> f = h.sender.activate(SN, NEW_MN);
+        assertFalse(f.isDone());
+        assertNotNull(ch.readOutbound());
+    }
+
+    /**
+     * 已经有 MN 的数采仪每天上传硬件指纹（8.3 a）：当普通通知，回 9013、交给业务，不进待激活表
+     */
+    @Test
+    void activatedDeviceDailyFingerprint() {
+        DialogHarness h = harness(new Recorder());
+        String data = table("C.2").get(0).norm.replace("MN=;", "MN=" + NEW_MN + ";");
+        h.inject(data);
+        assertEquals(Hj212Commands.NOTIFY_ACK, h.read().getCn());
+        assertEquals(1, h.received.size());
+        assertTrue(h.sender.pendingActivations().isEmpty());
+        assertNotNull(h.sessions.get(NEW_MN));
+    }
+}

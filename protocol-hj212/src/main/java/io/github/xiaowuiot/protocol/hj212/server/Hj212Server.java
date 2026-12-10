@@ -4,6 +4,7 @@ import io.github.xiaowuiot.protocol.codec.server.TcpServer;
 import io.github.xiaowuiot.protocol.codec.session.Session;
 import io.github.xiaowuiot.protocol.codec.session.SessionManager;
 import io.github.xiaowuiot.protocol.codec.util.RateLimitedLog;
+import io.github.xiaowuiot.protocol.hj212.Hj212Anomaly;
 import io.github.xiaowuiot.protocol.hj212.Hj212Commands;
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
 import io.github.xiaowuiot.protocol.hj212.Hj212Split;
@@ -50,6 +51,8 @@ public class Hj212Server {
         handler.setLockIdentity(b.lockIdentity);
         handler.setAckPolicy(b.ackPolicy);
         handler.setSplitMode(b.splitMode, b.splitListener);
+        handler.setUnactivatedPolicy(b.unactivatedPolicy);
+        commandSender.setActivationHandler(b.activation);
         this.server = new TcpServer("212 接入服务", PROTOCOL, b.port, b.idleSeconds, b.workerThreads,
                 pipeline -> {
                     Hj212Codecs.addTo(pipeline, b.keys, Hj212Codecs.Role.PLATFORM, b.plaintextPolicy, b.oversize);
@@ -109,6 +112,16 @@ public class Hj212Server {
         String ackFor(Hj212Packet p);
     }
 
+    /**
+     * 没激活的数采仪（MN 为空）发来 1001、心跳以外的报文
+     */
+    public enum UnactivatedPolicy {
+        /** 丢弃，包上记 UNACTIVATED_DATA（默认） */
+        DROP,
+        /** 交给 Listener（会话是临时的、不进会话表），包上记 UNACTIVATED_DATA */
+        DELIVER
+    }
+
     @ChannelHandler.Sharable
     public static class Handler extends SimpleChannelInboundHandler<Hj212Packet> {
 
@@ -124,6 +137,8 @@ public class Hj212Server {
         private static final RateLimitedLog SWITCH_LOG = new RateLimitedLog(log, 5000);
         private volatile boolean lockIdentity = true;
         private volatile AckPolicy ackPolicy = AckPolicy.STANDARD;
+        private volatile UnactivatedPolicy unactivatedPolicy = UnactivatedPolicy.DROP;
+        private static final RateLimitedLog UNACTIVATED_LOG = new RateLimitedLog(log, 5000);
 
         public Handler(SessionManager sessions, BiPredicate<String, String> passwordChecker, Listener listener) {
             this(sessions, passwordChecker, listener, new Hj212CommandSender(sessions), false);
@@ -140,6 +155,13 @@ public class Hj212Server {
 
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, Hj212Packet received) {
+            if (received.getMn().isEmpty()) {
+                // 2025 版没激活的数采仪：MN 为空，不能进会话表（以 "" 为键注册的话，两台未激活的数采仪会互相顶掉）
+                onUnactivated(ctx, received);
+                return;
+            }
+            String expectedMn = ctx.channel().attr(Hj212CommandSender.EXPECTED_MN).get();
+            boolean activating = received.getMn().equals(expectedMn) && SessionManager.get(ctx.channel()) == null;
             if (!passwordChecker.test(received.getMn(), received.getPw())) {
                 log.warn("{} 设备 {} 密码错误，丢弃", ctx.channel(), received.getMn());
                 // 现场机每条数据都带密码，密码错了每条都会失败：同一条连接上同一个 MN 只记一次
@@ -160,7 +182,8 @@ public class Hj212Server {
                 if (session != null) {
                     sessions.unregister(ctx.channel());
                 }
-                sessions.authResult(PROTOCOL, ctx.channel(), received.getMn(), "密码校验", true, null);
+                // 激活中的数采仪用新 MN 回 9011：这条连接之前没有会话（1001 时 MN 为空不建会话），按新 MN 上线
+                sessions.authResult(PROTOCOL, ctx.channel(), received.getMn(), activating ? "激活" : "密码校验", true, null);
                 session = sessions.register(received.getMn(), PROTOCOL, ctx.channel());
             }
             session.touch();
@@ -189,6 +212,69 @@ public class Hj212Server {
             for (Hj212Packet p : assembler.offer(received)) {
                 deliver(ctx, session, p, ackedEarly ? null : ack);
             }
+        }
+
+        /**
+         * MN 为空的报文（2025 版没激活的数采仪）：
+         * <ul>
+         *     <li>1001 上传硬件序号：回 9013，记进待激活表；配了激活处理器就交给它，没配就交给 Listener（会话是临时的、不进会话表）</li>
+         *     <li>9015 心跳：回 9013，不建会话</li>
+         *     <li>其他命令：默认丢弃并记异常（没激活的数采仪不应该上传数据），{@link UnactivatedPolicy#DELIVER} 时交给 Listener</li>
+         * </ul>
+         * 不调用 passwordChecker：MN 为空无从校验，PW 由激活处理器判断
+         */
+        private void onUnactivated(ChannelHandlerContext ctx, Hj212Packet p) {
+            String ack = ackPolicy.ackFor(p);
+            String cn = p.getCn();
+            if (Hj212Commands.HARDWARE_SN.equals(cn)) {
+                if (ack != null) {
+                    ctx.writeAndFlush(ackPacket(p, ack));
+                }
+                Hj212Activation activation = new Hj212Activation(p, ctx.channel());
+                if (activation.hardwareSn() == null) {
+                    log.warn("{} 1001 里没有硬件序号 i23005，不能激活", ctx.channel());
+                }
+                commandSender.registerActivation(activation);
+                Hj212ActivationHandler h = commandSender.getActivationHandler();
+                if (h != null) {
+                    try {
+                        h.onHardwareInfo(activation);
+                    } catch (RuntimeException e) {
+                        log.warn("{} 激活处理失败", ctx.channel(), e);
+                    }
+                } else {
+                    listener.onPacket(new Session("", PROTOCOL, ctx.channel()), p);
+                }
+                return;
+            }
+            if (Hj212Commands.HEARTBEAT.equals(cn)) {
+                if (ack != null) {
+                    ctx.writeAndFlush(ackPacket(p, ack));
+                }
+                return;
+            }
+            p.addAnomaly(new Hj212Anomaly(Hj212Anomaly.Type.UNACTIVATED_DATA, -1, cn));
+            if (unactivatedPolicy == UnactivatedPolicy.DROP) {
+                UNACTIVATED_LOG.warn("没激活的数采仪（MN 为空）发来 " + cn + "，丢弃", ctx.channel().toString(), null);
+                return;
+            }
+            boolean early = ack != null && (Hj212Commands.NOTIFY_ACK.equals(ack) || p.isSplit());
+            if (early) {
+                ctx.writeAndFlush(ackPacket(p, ack));
+            }
+            String lateAck = early ? null : ack;
+            listener.onPacket(new Session("", PROTOCOL, ctx.channel()), p).whenComplete((v, e) -> {
+                if (e == null && lateAck != null) {
+                    ctx.writeAndFlush(ackPacket(p, lateAck));
+                }
+            });
+        }
+
+        /**
+         * MN 为空、1001 和心跳以外的报文怎么办，默认丢弃
+         */
+        public void setUnactivatedPolicy(UnactivatedPolicy policy) {
+            this.unactivatedPolicy = policy;
         }
 
         /**
@@ -301,6 +387,7 @@ public class Hj212Server {
         @Override
         public void channelInactive(ChannelHandlerContext ctx) {
             sessions.disconnected(PROTOCOL, ctx.channel());
+            commandSender.removeActivations(ctx.channel());
             ctx.fireChannelInactive();
         }
 
@@ -342,6 +429,25 @@ public class Hj212Server {
         private Hj212Split.SplitMode splitMode = Hj212Split.SplitMode.PASS_THROUGH;
         private Hj212Split.GroupListener splitListener;
         private Supplier<LocalDateTime> clock;
+        private Hj212ActivationHandler activation;
+        private UnactivatedPolicy unactivatedPolicy = UnactivatedPolicy.DROP;
+
+        /**
+         * 2025 版联网激活（1001 / 1002）的处理器，见 {@link Hj212ActivationHandler}。不配置时 1001 交给 Listener，
+         * 业务层可以自己调用 {@link Hj212CommandSender#activate(String, String)}
+         */
+        public Builder activation(Hj212ActivationHandler handler) {
+            this.activation = handler;
+            return this;
+        }
+
+        /**
+         * 没激活的数采仪（MN 为空）发来 1001、心跳以外的报文：DROP（默认）丢弃，DELIVER 交给 Listener
+         */
+        public Builder unactivatedData(UnactivatedPolicy policy) {
+            this.unactivatedPolicy = policy;
+            return this;
+        }
 
         /**
          * 分包交出方式：PASS_THROUGH（默认）每包立即交给 Listener；MERGE 收齐再合并成一包交出（0.1 版的做法）

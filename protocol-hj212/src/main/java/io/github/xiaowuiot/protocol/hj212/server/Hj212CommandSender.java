@@ -8,6 +8,7 @@ import io.github.xiaowuiot.protocol.hj212.Hj212Crypto;
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
 import io.github.xiaowuiot.protocol.hj212.codec.Hj212Codecs;
 import io.netty.channel.Channel;
+import io.netty.util.AttributeKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,6 +17,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -474,6 +476,109 @@ public class Hj212CommandSender {
 
     public int pendingCount() {
         return pending.size();
+    }
+
+    // ===== 联网激活（2025 版 1001 / 1002） =====
+
+    /**
+     * 连接上记下"激活后应该用的 MN"：现场机回 9011 时 MN 从空变成这个值，身份检查放行
+     */
+    static final AttributeKey<String> EXPECTED_MN = AttributeKey.valueOf("hj212.expectedMn");
+
+    /**
+     * 待激活表：连接 + 硬件序号 → 数采仪。没激活的数采仪不进会话表（MN 都是空的，进了会互相顶掉）
+     */
+    private final Map<String, Hj212Activation> activations = new ConcurrentHashMap<>();
+    private volatile Hj212ActivationHandler activationHandler;
+
+    public void setActivationHandler(Hj212ActivationHandler handler) {
+        this.activationHandler = handler;
+    }
+
+    public Hj212ActivationHandler getActivationHandler() {
+        return activationHandler;
+    }
+
+    /**
+     * 收到 1001（MN 为空）：记进待激活表，同一条连接、同一个硬件序号重复发的更新原记录
+     */
+    void registerActivation(Hj212Activation a) {
+        activations.put(activationKey(a.channel(), a.hardwareSn()), a);
+    }
+
+    /**
+     * 连接断开：这条连接上的待激活记录清掉
+     */
+    void removeActivations(Channel channel) {
+        activations.values().removeIf(a -> a.channel() == channel);
+    }
+
+    /**
+     * 待激活的数采仪（已断开的不列）
+     */
+    public Collection<Hj212Activation> pendingActivations() {
+        List<Hj212Activation> out = new ArrayList<>();
+        for (Hj212Activation a : activations.values()) {
+            if (a.isConnected()) {
+                out.add(a);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 给待激活的数采仪分配入网编码：从它发 1001 的那条连接下发 1002（附录 C.3），ST、PW 用 1001 里的。
+     * 现场机用新 MN 回 9011 时平台按新 MN 建会话；9012 执行成功后回调 {@link Hj212ActivationHandler#onActivated}，
+     * 失败回调 {@link Hj212ActivationHandler#onActivationFailed}，数采仪留在待激活表里
+     *
+     * @param hardwareSn 1001 里的 i23005
+     * @param newMn      分配的入网编码
+     */
+    public CompletableFuture<Result> activate(String hardwareSn, String newMn) {
+        Hj212Activation a = null;
+        for (Hj212Activation x : activations.values()) {
+            if (x.isConnected() && hardwareSn.equals(x.hardwareSn()) && (a == null || x.receivedAt() >= a.receivedAt())) {
+                a = x;
+            }
+        }
+        if (a == null) {
+            return failed(new IllegalStateException("硬件序号 " + hardwareSn + " 不在待激活表里，或者连接已断开"));
+        }
+        if (newMn == null || newMn.isEmpty()) {
+            return failed(new IllegalArgumentException("入网编码不能为空"));
+        }
+        Hj212Activation activation = a;
+        Channel channel = a.channel();
+        Hj212Packet p = new Hj212Packet().setQn(nextQn()).setSt(a.st() != null ? a.st() : "32").setCn(Hj212Commands.SET_MN)
+                .setPw(a.pw()).setMn(newMn).setFlag(a.version() << 2 | Hj212Packet.FLAG_NEED_ACK)
+                .putFactor("i23005", "Info", hardwareSn);
+        channel.attr(EXPECTED_MN).set(newMn);
+        CompletableFuture<Result> f = dispatch(p, channel, Hj212Request.of(newMn, Hj212Commands.SET_MN));
+        f.whenComplete((r, e) -> {
+            channel.attr(EXPECTED_MN).compareAndSet(newMn, null);
+            Hj212ActivationHandler h = activationHandler;
+            boolean ok = e == null && r.isSuccess();
+            if (ok) {
+                activations.remove(activationKey(channel, hardwareSn), activation);
+            }
+            if (h == null) {
+                return;
+            }
+            try {
+                if (ok) {
+                    h.onActivated(sessions.get(newMn), activation);
+                } else {
+                    h.onActivationFailed(activation, e == null ? r : null, e);
+                }
+            } catch (RuntimeException ex) {
+                log.warn("{} 激活回调失败", hardwareSn, ex);
+            }
+        });
+        return f;
+    }
+
+    private static String activationKey(Channel channel, String hardwareSn) {
+        return channel.id().asLongText() + "@" + Integer.toHexString(System.identityHashCode(channel)) + "/" + hardwareSn;
     }
 
     /**
