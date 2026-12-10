@@ -45,6 +45,7 @@ public class Hj212Server {
         this.commandSender = new Hj212CommandSender(sessions);
         Handler handler = new Handler(sessions, b.passwordChecker, b.listener, commandSender, b.autoTimeSync);
         handler.setLockIdentity(b.lockIdentity);
+        handler.setAckPolicy(b.ackPolicy);
         this.server = new TcpServer("212 接入服务", PROTOCOL, b.port, b.idleSeconds, b.workerThreads,
                 pipeline -> {
                     Hj212Codecs.addTo(pipeline, b.keys, b.oversize);
@@ -90,6 +91,20 @@ public class Hj212Server {
         CompletionStage<Void> onPacket(Session session, Hj212Packet packet);
     }
 
+    /**
+     * 平台收到现场机的报文后自动回什么应答（9013 / 9014），返回 null 表示不回。
+     * 业务层要自己回应答、或者厂家扩展命令也要应答时替换
+     */
+    @FunctionalInterface
+    public interface AckPolicy {
+        /** 按标准：{@link Hj212Commands#ackFor(Hj212Packet)} */
+        AckPolicy STANDARD = Hj212Commands::ackFor;
+        /** 一律不自动回 */
+        AckPolicy NONE = p -> null;
+
+        String ackFor(Hj212Packet p);
+    }
+
     @ChannelHandler.Sharable
     public static class Handler extends SimpleChannelInboundHandler<Hj212Packet> {
 
@@ -104,6 +119,7 @@ public class Hj212Server {
         private static final io.netty.util.AttributeKey<String> PW_FAILED = io.netty.util.AttributeKey.valueOf("hj212.pwFailed");
         private static final RateLimitedLog SWITCH_LOG = new RateLimitedLog(log, 5000);
         private volatile boolean lockIdentity = true;
+        private volatile AckPolicy ackPolicy = AckPolicy.STANDARD;
 
         public Handler(SessionManager sessions, BiPredicate<String, String> passwordChecker, Listener listener) {
             this(sessions, passwordChecker, listener, new Hj212CommandSender(sessions), false);
@@ -155,9 +171,12 @@ public class Hj212Server {
             if (received.getSt() != null && !Hj212Packet.ST_SYSTEM.equals(received.getSt())) {
                 session.setAttribute(Hj212CommandSender.ATTR_ST, received.getSt());
             }
-            if (received.isSplit() && received.needAck() && Hj212Commands.isData(received.getCn())) {
-                // 分包的每一包都要应答，否则现场机会重发这一包
-                ctx.writeAndFlush(received.dataAck());
+            // 应答按命令类型和 Flag 的应答位决定（Hj212Commands.ackFor），和版本无关。
+            // 通知应答和业务处理无关，先回；分包每一包单独应答（附录 C.58、2017 C.50），和归组无关，也先回
+            String ack = ackPolicy.ackFor(received);
+            boolean ackedEarly = ack != null && (Hj212Commands.NOTIFY_ACK.equals(ack) || received.isSplit());
+            if (ackedEarly) {
+                ctx.writeAndFlush(ackPacket(received, ack));
             }
             Hj212Packet p = assembler.add(received);
             if (p == null) {
@@ -166,56 +185,54 @@ public class Hj212Server {
             if (commandSender.onPacket(p)) {
                 if (!Hj212Commands.isData(p.getCn())) {
                     // 9011 / 9012 / 9013，以及参数命令的返回数据（比如 1011 的现场机时间）：交给等待方就够了。
-                    // 2025 版返回的数据包有自己的 QN（比如提取日志 3020），要求应答的照样回 9014
-                    if (needsRequestedAck(p) && !received.isSplit()) {
-                        ctx.writeAndFlush(p.dataAck());
+                    // 要求应答的照样回（2017 C.34 的 3015 留样响应、2025 C.48 提取回来的日志）
+                    if (ack != null && !ackedEarly) {
+                        ctx.writeAndFlush(ackPacket(p, ack));
                     }
                     return;
                 }
-                // 平台提取的历史数据：也交给业务处理（补进数据库）。2017 版回包和请求同一个 QN，不回 9014；
-                // 2025 版每包是新 QN，Flag 要求应答时（附录 C.56）要回 9014，否则现场机会重发
+                // 平台提取的历史数据：也交给业务处理（补进数据库）。两版都是 Flag 要求应答就回 9014
+                // （2025 C.56、2017 C.48），否则现场机会重发
                 p.markRequested();
             }
             if (Hj212Commands.HEARTBEAT.equals(p.getCn())) {
-                // 2025 版心跳包（表 C.54）：会话已经刷新过了，要求应答的回 9013，不往下游送
-                if (p.needAck()) {
-                    ctx.writeAndFlush(p.reply(Hj212Commands.NOTIFY_ACK));
-                }
+                // 2025 版心跳包（表 C.54）：会话已经刷新过了，9013 也回过了，不往下游送
                 return;
             }
             if (Hj212Commands.TIME_CALIBRATION_REQ.equals(p.getCn())) {
-                onTimeCalibration(ctx, p);
+                onTimeCalibration(p);
                 return;
             }
             Hj212Packet packet = p;
+            String lateAck = ackedEarly ? null : ack;
             listener.onPacket(session, packet).whenComplete((v, e) -> {
                 if (e != null) {
                     FAILURE_LOG.warn("处理失败，不回应答", ctx.channel() + " " + packet.getMn(), e);
                     return;
                 }
-                // 只有 Flag 要求应答的才回，回多了有的数采仪会当成指令，报错；分包的已经逐包应答过了
-                boolean ack = packet.isRequested() ? needsRequestedAck(packet) : packet.needAck();
-                if (ack && !received.isSplit() && Hj212Commands.isData(packet.getCn())) {
-                    ctx.writeAndFlush(packet.dataAck());
+                // 只有 Flag 要求应答的才回，回多了有的数采仪会当成指令，报错；业务处理成功才回，失败了让现场机重发
+                if (lateAck != null) {
+                    ctx.writeAndFlush(ackPacket(packet, lateAck));
                 }
             });
         }
 
-        /**
-         * 命令返回的数据要不要回 9014：只有 2025 版、Flag 要求应答、不是 9011~9014 这类交互包
-         */
-        private static boolean needsRequestedAck(Hj212Packet p) {
-            return p.needAck() && p.version() >= Hj212Packet.VERSION_2025 && p.getCn() != null && !p.getCn().startsWith("90");
+        private static Hj212Packet ackPacket(Hj212Packet p, String ackCn) {
+            return Hj212Commands.NOTIFY_ACK.equals(ackCn) ? p.reply(Hj212Commands.NOTIFY_ACK) : p.dataAck();
         }
 
         /**
-         * 现场机请求校时（1013）：先回通知应答，再用 1012 把平台的时间设置给它。
+         * 平台收到现场机报文后回什么应答，默认按 {@link Hj212Commands#ackFor(Hj212Packet)}
+         */
+        public void setAckPolicy(AckPolicy ackPolicy) {
+            this.ackPolicy = ackPolicy;
+        }
+
+        /**
+         * 现场机请求校时（1013）：9013 已经回过了，再用 1012 把平台的时间设置给它。
          * 现场机的时钟会漂，一个月差几分钟很常见；数据时间不准，小时均值、日均值就会算到错误的时段里
          */
-        private void onTimeCalibration(ChannelHandlerContext ctx, Hj212Packet p) {
-            if (p.needAck()) {
-                ctx.writeAndFlush(p.reply(Hj212Commands.NOTIFY_ACK));
-            }
+        private void onTimeCalibration(Hj212Packet p) {
             if (!autoTimeSync) {
                 return;
             }
@@ -279,6 +296,15 @@ public class Hj212Server {
         private Hj212Codecs.KeyLookup keys;
         private boolean lockIdentity = true;
         private Hj212Codecs.OversizePolicy oversize = Hj212Codecs.OversizePolicy.WARN;
+        private AckPolicy ackPolicy = AckPolicy.STANDARD;
+
+        /**
+         * 自动应答规则，默认按标准（{@link Hj212Commands#ackFor(Hj212Packet)}）；{@link AckPolicy#NONE} 全部由业务层自己回
+         */
+        public Builder ackPolicy(AckPolicy policy) {
+            this.ackPolicy = policy;
+            return this;
+        }
 
         public Builder port(int port) {
             this.port = port;
