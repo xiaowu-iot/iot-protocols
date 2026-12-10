@@ -186,6 +186,32 @@ public final class Hj212Format {
     }
 
     /**
+     * 只解析 CP 之前的明文包头（QN、ST、CN、PW、MN、Flag……），CP 不管是明文还是密文都不碰。
+     * 解码器靠它在解密之前知道是哪台设备、什么命令、哪个版本
+     *
+     * @param dataSegment 数据段字节
+     * @throws IllegalArgumentException 找不到 CP=&amp;&amp;、缺 CN 或 MN
+     */
+    public static Hj212Packet parseHeader(byte[] dataSegment) {
+        byte[] cp = CP_START.getBytes(StandardCharsets.US_ASCII);
+        int at = -1;
+        outer:
+        for (int i = 0; i <= dataSegment.length - cp.length; i++) {
+            for (int j = 0; j < cp.length; j++) {
+                if (dataSegment[i + j] != cp[j]) {
+                    continue outer;
+                }
+            }
+            at = i;
+            break;
+        }
+        if (at < 0) {
+            throw new IllegalArgumentException("找不到 CP=&&");
+        }
+        return parse(new String(dataSegment, 0, at, StandardCharsets.ISO_8859_1) + CP_START + CP_END);
+    }
+
+    /**
      * CP 之前的部分：key=value，分号分隔（宽进时逗号也算）
      */
     private static void parseHeader(String data, int cpIndex, Hj212Packet p, ParseOptions o) {

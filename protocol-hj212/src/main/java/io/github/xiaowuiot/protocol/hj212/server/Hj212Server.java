@@ -43,12 +43,13 @@ public class Hj212Server {
     private Hj212Server(Builder b) {
         this.sessions = b.sessions != null ? b.sessions : new SessionManager();
         this.commandSender = new Hj212CommandSender(sessions);
+        commandSender.setKeys(b.keys);
         Handler handler = new Handler(sessions, b.passwordChecker, b.listener, commandSender, b.autoTimeSync);
         handler.setLockIdentity(b.lockIdentity);
         handler.setAckPolicy(b.ackPolicy);
         this.server = new TcpServer("212 接入服务", PROTOCOL, b.port, b.idleSeconds, b.workerThreads,
                 pipeline -> {
-                    Hj212Codecs.addTo(pipeline, b.keys, b.oversize);
+                    Hj212Codecs.addTo(pipeline, b.keys, Hj212Codecs.Role.PLATFORM, b.plaintextPolicy, b.oversize);
                     pipeline.addLast("handler", handler);
                 },
                 () -> sessions.closeAll(PROTOCOL));
@@ -166,8 +167,11 @@ public class Hj212Server {
                 session.setAttribute(Hj212CommandSender.ATTR_PW, received.getPw());
             }
             session.setAttribute(Hj212CommandSender.ATTR_VERSION, received.version());
-            // 2025 版：设备用哪把密钥加密，平台下发要加密的命令就用哪把；设备改回明文了就不再加密
-            session.setAttribute(Hj212CommandSender.ATTR_KEY, received.isEncrypted() ? received.getCipherKey() : null);
+            // 2025 版：记下最近一次解开加密报文用的密钥，只供诊断。明文报文（心跳、9011 这些本来就不加密）不能把它清掉，
+            // 平台下发 1014 用的密钥从 KeyLookup 取，见 Hj212CommandSender
+            if (received.isEncrypted()) {
+                session.setAttribute(Hj212CommandSender.ATTR_KEY, received.getCipherKey());
+            }
             if (received.getSt() != null && !Hj212Packet.ST_SYSTEM.equals(received.getSt())) {
                 session.setAttribute(Hj212CommandSender.ATTR_ST, received.getSt());
             }
@@ -297,6 +301,16 @@ public class Hj212Server {
         private boolean lockIdentity = true;
         private Hj212Codecs.OversizePolicy oversize = Hj212Codecs.OversizePolicy.WARN;
         private AckPolicy ackPolicy = AckPolicy.STANDARD;
+        private Hj212Codecs.PlaintextPolicy plaintextPolicy = Hj212Codecs.PlaintextPolicy.REJECT;
+
+        /**
+         * 登记为必须加密（{@link Hj212Codecs.KeyLookup.Mode#REQUIRED}）的设备发来应加密却是明文的报文：
+         * REJECT（默认）丢弃，ACCEPT_WITH_ANOMALY 收下并记异常
+         */
+        public Builder plaintextPolicy(Hj212Codecs.PlaintextPolicy policy) {
+            this.plaintextPolicy = policy;
+            return this;
+        }
 
         /**
          * 自动应答规则，默认按标准（{@link Hj212Commands#ackFor(Hj212Packet)}）；{@link AckPolicy#NONE} 全部由业务层自己回
@@ -348,7 +362,8 @@ public class Hj212Server {
         }
 
         /**
-         * 按 MN 查 2025 版的通信密钥（SM4），用来解密加密报文。不设置的话加密报文 CRC 对不上，会被丢弃
+         * 按 MN 查 2025 版的通信密钥（SM4）：解密上行加密报文，下发 1014 时取当前密钥加密。
+         * 不设置的话加密报文 CRC 对不上会被丢弃，1014 也发不出去。设备的加密登记见 {@link Hj212Codecs.KeyLookup#mode(String)}
          */
         public Builder keys(Hj212Codecs.KeyLookup keys) {
             this.keys = keys;

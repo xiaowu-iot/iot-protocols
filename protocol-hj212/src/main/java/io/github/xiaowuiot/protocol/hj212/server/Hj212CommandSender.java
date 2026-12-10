@@ -5,6 +5,7 @@ import io.github.xiaowuiot.protocol.codec.session.SessionManager;
 import io.github.xiaowuiot.protocol.hj212.Hj212Commands;
 import io.github.xiaowuiot.protocol.hj212.Hj212Crypto;
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
+import io.github.xiaowuiot.protocol.hj212.codec.Hj212Codecs;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,7 +47,10 @@ public class Hj212CommandSender {
     public static final String ATTR_ST = "hj212.st";
     public static final String ATTR_PW = "hj212.pw";
     public static final String ATTR_VERSION = "hj212.version";
-    /** 2025 版设备加密用的密钥（最近一条加密报文解开时用的那把） */
+    /**
+     * 2025 版：最近一次解开这台设备加密报文用的密钥，只供诊断查看。
+     * 平台下发要加密的命令时不用它，用 {@link Hj212Codecs.KeyLookup#currentKey(String)}
+     */
     public static final String ATTR_KEY = "hj212.key";
 
     public static final class Result {
@@ -101,9 +105,25 @@ public class Hj212CommandSender {
     private final AtomicLong lastQn = new AtomicLong();
     private volatile int overTimeSeconds = 5;
     private volatile int reCount = 3;
+    private volatile Hj212Codecs.KeyLookup keys;
+    private volatile Hj212KeyEvents keyEvents;
 
     public Hj212CommandSender(SessionManager sessions) {
         this.sessions = sessions;
+    }
+
+    /**
+     * 2025 版下发要加密的命令（1014）时用的密钥来源，取 {@link Hj212Codecs.KeyLookup#currentKey(String)}
+     */
+    public void setKeys(Hj212Codecs.KeyLookup keys) {
+        this.keys = keys;
+    }
+
+    /**
+     * 1014 设置新密钥执行成功后回调
+     */
+    public void setKeyEvents(Hj212KeyEvents keyEvents) {
+        this.keyEvents = keyEvents;
     }
 
     /**
@@ -136,9 +156,16 @@ public class Hj212CommandSender {
         if (params != null) {
             params.forEach(p::putParam);
         }
-        byte[] cipherKey = session.getAttribute(ATTR_KEY);
-        if (cipherKey != null && version != null && version >= Hj212Packet.VERSION_2025 && Hj212Crypto.mustEncrypt(cn)) {
-            // 2025 版规定数据命令（2000~2999）、1014 更新密钥、3020 要加密 CP；1014 明文发出去等于把新密钥公开了
+        if (Hj212Crypto.mustEncrypt(cn, Hj212Crypto.Direction.DOWNLINK, p.version())) {
+            // 6.4.4：平台下发的命令里只有 1014 要加密（用旧密钥，附录 C.8），2xxx、3020 请求不加密。
+            // 密钥从登记处取，不从最近一条报文取：设备的心跳、9011 都是明文，不能因此把 1014 明文发出去
+            Hj212Codecs.KeyLookup k = keys;
+            byte[] cipherKey = k == null ? null : k.currentKey(mn);
+            if (cipherKey == null) {
+                CompletableFuture<Result> f = new CompletableFuture<>();
+                f.completeExceptionally(new IllegalStateException("设备 " + mn + " 没有登记通信密钥，" + cn + " 不能明文下发"));
+                return f;
+            }
             p.encryptWith(cipherKey);
         }
         Pending pd = new Pending(p);
@@ -220,6 +247,15 @@ public class Hj212CommandSender {
                     Session s = sessions.get(p.getMn());
                     if (s != null) {
                         s.setAttribute(ATTR_PW, pd.request.getParam("NewPW"));
+                    }
+                }
+                Hj212KeyEvents ke = keyEvents;
+                if (Hj212Commands.SECRET_KEY.equals(pd.request.getCn()) && pd.result.isSuccess() && ke != null
+                        && pd.request.getParam("NewSK") != null) {
+                    try {
+                        ke.onKeyChanged(pd.request.getMn(), pd.request.getParam("NewSK"), pd.request.getParam("SKCreateTime"));
+                    } catch (RuntimeException e) {
+                        log.warn("{} 新密钥回调失败", pd.request.getMn(), e);
                     }
                 }
                 pd.future.complete(pd.result);
