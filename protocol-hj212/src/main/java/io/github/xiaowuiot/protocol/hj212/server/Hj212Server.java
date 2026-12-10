@@ -47,6 +47,7 @@ public class Hj212Server {
         Handler handler = new Handler(sessions, b.passwordChecker, b.listener, commandSender, b.autoTimeSync);
         handler.setLockIdentity(b.lockIdentity);
         handler.setAckPolicy(b.ackPolicy);
+        handler.setSplitMode(b.splitMode, b.splitListener);
         this.server = new TcpServer("212 接入服务", PROTOCOL, b.port, b.idleSeconds, b.workerThreads,
                 pipeline -> {
                     Hj212Codecs.addTo(pipeline, b.keys, Hj212Codecs.Role.PLATFORM, b.plaintextPolicy, b.oversize);
@@ -115,7 +116,7 @@ public class Hj212Server {
         private final BiPredicate<String, String> passwordChecker;
         private final Listener listener;
         private final Hj212CommandSender commandSender;
-        private final Hj212Split.Assembler assembler = new Hj212Split.Assembler(60_000);
+        private volatile Hj212Split.Assembler assembler = new Hj212Split.Assembler(60_000, Hj212Split.SplitMode.PASS_THROUGH);
         private final boolean autoTimeSync;
         private static final io.netty.util.AttributeKey<String> PW_FAILED = io.netty.util.AttributeKey.valueOf("hj212.pwFailed");
         private static final RateLimitedLog SWITCH_LOG = new RateLimitedLog(log, 5000);
@@ -182,15 +183,21 @@ public class Hj212Server {
             if (ackedEarly) {
                 ctx.writeAndFlush(ackPacket(received, ack));
             }
-            Hj212Packet p = assembler.add(received);
-            if (p == null) {
-                return;
+            // 分包默认逐包交出（PASS_THROUGH），MERGE 时收齐才交出合并后的一包
+            for (Hj212Packet p : assembler.offer(received)) {
+                deliver(ctx, session, p, ackedEarly ? null : ack);
             }
+        }
+
+        /**
+         * @param ack 还没回、要在处理之后回的应答，null 表示不用回或者已经回过了
+         */
+        private void deliver(ChannelHandlerContext ctx, Session session, Hj212Packet p, String ack) {
             if (commandSender.onPacket(p)) {
                 if (!Hj212Commands.isData(p.getCn())) {
                     // 9011 / 9012 / 9013，以及参数命令的返回数据（比如 1011 的现场机时间）：交给等待方就够了。
                     // 要求应答的照样回（2017 C.34 的 3015 留样响应、2025 C.48 提取回来的日志）
-                    if (ack != null && !ackedEarly) {
+                    if (ack != null) {
                         ctx.writeAndFlush(ackPacket(p, ack));
                     }
                     return;
@@ -208,7 +215,7 @@ public class Hj212Server {
                 return;
             }
             Hj212Packet packet = p;
-            String lateAck = ackedEarly ? null : ack;
+            String lateAck = ack;
             listener.onPacket(session, packet).whenComplete((v, e) -> {
                 if (e != null) {
                     FAILURE_LOG.warn("处理失败，不回应答", ctx.channel() + " " + packet.getMn(), e);
@@ -230,6 +237,19 @@ public class Hj212Server {
          */
         public void setAckPolicy(AckPolicy ackPolicy) {
             this.ackPolicy = ackPolicy;
+        }
+
+        /**
+         * 分包交出方式，默认 {@link Hj212Split.SplitMode#PASS_THROUGH} 逐包交出；listener 可以为 null
+         */
+        public void setSplitMode(Hj212Split.SplitMode mode, Hj212Split.GroupListener listener) {
+            Hj212Split.Assembler a = new Hj212Split.Assembler(60_000, mode);
+            a.setListener(listener);
+            this.assembler = a;
+        }
+
+        public Hj212Split.Assembler getAssembler() {
+            return assembler;
         }
 
         /**
@@ -301,6 +321,24 @@ public class Hj212Server {
         private boolean lockIdentity = true;
         private Hj212Codecs.OversizePolicy oversize = Hj212Codecs.OversizePolicy.WARN;
         private AckPolicy ackPolicy = AckPolicy.STANDARD;
+        private Hj212Split.SplitMode splitMode = Hj212Split.SplitMode.PASS_THROUGH;
+        private Hj212Split.GroupListener splitListener;
+
+        /**
+         * 分包交出方式：PASS_THROUGH（默认）每包立即交给 Listener；MERGE 收齐再合并成一包交出（0.1 版的做法）
+         */
+        public Builder splitMode(Hj212Split.SplitMode mode) {
+            this.splitMode = mode;
+            return this;
+        }
+
+        /**
+         * 分包收齐、超时缺包时回调，可以拿来补采
+         */
+        public Builder splitListener(Hj212Split.GroupListener listener) {
+            this.splitListener = listener;
+            return this;
+        }
         private Hj212Codecs.PlaintextPolicy plaintextPolicy = Hj212Codecs.PlaintextPolicy.REJECT;
 
         /**

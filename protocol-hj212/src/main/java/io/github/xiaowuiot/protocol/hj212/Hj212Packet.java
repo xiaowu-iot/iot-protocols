@@ -275,6 +275,52 @@ public class Hj212Packet {
     }
 
     /**
+     * 分包归属：同一组的分包 key 相同（MN/CN/PNUM/DataTime，见 {@link Hj212Split#groupKey}）。
+     * 逐包交出时下游可以拿来去重、发现缺包；合并后的包 pno 为 null
+     */
+    public static final class SplitGroup {
+        private final String key;
+        private final Integer pno;
+        private final int pnum;
+
+        public SplitGroup(String key, Integer pno, int pnum) {
+            this.key = key;
+            this.pno = pno;
+            this.pnum = pnum;
+        }
+
+        public String key() {
+            return key;
+        }
+
+        public Integer pno() {
+            return pno;
+        }
+
+        public int pnum() {
+            return pnum;
+        }
+
+        @Override
+        public String toString() {
+            return key + " " + (pno == null ? "合并" : pno + "/" + pnum);
+        }
+    }
+
+    private SplitGroup splitGroup;
+
+    /**
+     * 经过组包器的分包才有，见 {@link SplitGroup}
+     */
+    public SplitGroup getSplitGroup() {
+        return splitGroup;
+    }
+
+    void setSplitGroup(SplitGroup splitGroup) {
+        this.splitGroup = splitGroup;
+    }
+
+    /**
      * 报文里 RF 字段的原值（RF=0、RF=2 这类也照样留着），没有 RF 字段为 null
      */
     public String getRfRaw() {
