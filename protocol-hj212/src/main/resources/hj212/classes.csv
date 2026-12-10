@@ -1,0 +1,62 @@
+# 附录 B 的分类表：2025 版表 B.4、B.6、B.8、B.9、B.11、B.13，2017 版表 B.4、B.6、B.8、B.9（预留扩充的行不录）
+# B.4 / B.6 是 e / g 编码第 2 位（工艺），B.8 / B.9 是 i 编码第 2、3 位，B.11 是 d 编码第 2 位，B.13 是 p 编码第 2~3 位（行业）
+edition,table,code,name,nameEn,group
+2025,B.4,1,污水处理厂进口废水流量及污染物,WWTP influent flow and pollutants,
+2025,B.4,2,污水处理厂出口废水流量及污染物,WWTP effluent flow and pollutants,
+2025,B.4,3,传统活性污泥法,Conventional activated sludge process,
+2025,B.4,4,氧化沟法,Oxidation ditch process,
+2025,B.4,5,AO 法—A2O 法,AO / A2O process,
+2025,B.4,6,SBR 法,SBR process,
+2025,B.4,7,生物接触氧化法,Biological contact oxidation process,
+2025,B.4,8,生物滤池法,Biofilter process,
+2025,B.4,9,污水处理厂设计参数,WWTP design parameters,
+2025,B.6,1,湿法脱硫（石灰石/石灰-石膏法）,Wet desulfurization (limestone/lime-gypsum),脱硫设施
+2025,B.6,2,半干法脱硫（循环流化床法）,Semi-dry desulfurization (circulating fluidized bed),脱硫设施
+2025,B.6,3,SCR,SCR,脱硝设施
+2025,B.6,4,SNCR,SNCR,脱硝设施
+2025,B.6,5,电除尘,Electrostatic precipitator,除尘
+2025,B.6,6,布袋除尘,Bag filter,除尘
+2025,B.6,7,湿式电除尘,Wet electrostatic precipitator,除尘
+2025,B.8,1,自动监测现场仪器仪表,On-site automatic monitoring instrument,
+2025,B.8,2,数采仪,Data logger,
+2025,B.8,3,辅助设备,Auxiliary equipment,
+2025,B.8,4,水质自动采样系统,Automatic water sampling system,
+2025,B.8,5,用电采集模块,Power consumption acquisition module,
+2025,B.8,6,关键工况参数采集模块,Key operating condition acquisition module,
+2025,B.8,7,门禁系统,Access control system,
+2025,B.8,8,视频监控系统,Video surveillance system,
+2025,B.9,1,日志,Log,
+2025,B.9,2,状态,Status,
+2025,B.9,3,参数,Parameter,
+2025,B.11,1,总用电监测,Total power consumption monitoring,
+2025,B.11,2,生产设施用电监测,Production facility power monitoring,
+2025,B.11,3,污染治理设施用电监测,Pollution control facility power monitoring,
+2025,B.13,10,火力发电,Thermal power generation,
+2025,B.13,20,水泥,Cement,
+2025,B.13,30,造纸,Papermaking,
+2025,B.13,40,生活垃圾焚烧发电,Municipal solid waste incineration power generation,
+2025,B.13,41,危险废物焚烧,Hazardous waste incineration,
+2025,B.13,50,钢铁,Iron and steel,
+2025,B.13,11,加油站,Gas station,
+2025,B.13,99,其他行业（未发布工况标记规则行业）,Other industries (no published condition flag rules),
+2017,B.4,1,污水处理厂进口污水流量及污染物,WWTP influent flow and pollutants,
+2017,B.4,2,污水处理厂出口污水流量及污染物,WWTP effluent flow and pollutants,
+2017,B.4,3,传统活性污泥法,Conventional activated sludge process,
+2017,B.4,4,氧化沟法,Oxidation ditch process,
+2017,B.4,5,AO 法—A2O 法,AO / A2O process,
+2017,B.4,6,SBR 法,SBR process,
+2017,B.4,7,生物接触氧化法,Biological contact oxidation process,
+2017,B.4,8,生物滤池法,Biofilter process,
+2017,B.4,9,污水处理厂设计参数,WWTP design parameters,
+2017,B.6,1,湿法脱硫（石灰石/石灰-石膏法）,Wet desulfurization (limestone/lime-gypsum),脱硫设施
+2017,B.6,2,半干法脱硫（循环硫化床法）,Semi-dry desulfurization (circulating fluidized bed),脱硫设施
+2017,B.6,3,SCR,SCR,脱硝设施
+2017,B.6,4,SNCR,SNCR,脱硝设施
+2017,B.6,5,电除尘,Electrostatic precipitator,除尘
+2017,B.6,6,布袋除尘,Bag filter,除尘
+2017,B.8,1,在线监控（监测）仪器仪表,Online monitoring instrument,
+2017,B.8,2,数据采集传输仪,Data acquisition and transmission device,
+2017,B.8,3,辅助设备,Auxiliary equipment,
+2017,B.9,1,日志,Log,
+2017,B.9,2,状态,Status,
+2017,B.9,3,参数,Parameter,
