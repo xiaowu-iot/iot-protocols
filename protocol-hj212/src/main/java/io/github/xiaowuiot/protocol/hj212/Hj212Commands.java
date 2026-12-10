@@ -182,23 +182,29 @@ public final class Hj212Commands {
      * </ul>
      * 注意 B 在两版里含义不同：2017 版是"通讯异常"，2025 版是"闷炉"，按版本取名称用 {@link #flagName(String, int)}。
      * <p>
-     * 停运、维护、故障、校准、通讯异常、启停炉时的数据不是正常工况下的排放，<b>不能参与均值计算和超标判断</b>；
-     * 超限（T）是仪器正常、但数值超出了量程或限值，数据本身有效；故障 / 事故（Sr）时仍在排放，照常判断。
+     * 这个方法按 2017 版的约定判断：N、S、T、Sr、未标记算有效。2025 版 T 是超量程（无效时段，废气按量程上限修正后有效）、
+     * S 已删除、F 停运不参与统计、未标记要按附录 G 判定，这些区别见 {@link Hj212Flags#validity}。
+     *
+     * @deprecated 不分版本和介质，用 {@link Hj212Flags#validity(String, int, Hj212Flags.Medium)}
      */
+    @Deprecated
     public static boolean isValidFlag(String flag) {
-        return flag == null || "N".equals(flag) || "T".equals(flag) || "S".equals(flag) || "Sr".equals(flag);
+        return Hj212Flags.validity(flag, Hj212Packet.VERSION_2017, Hj212Flags.Medium.OTHER) == Hj212Flags.Validity.VALID;
     }
 
     /**
-     * 按协议版本取标记的中文名：B 在 2025 版是闷炉
+     * 按协议版本取标记的名称，用原文的叫法（2017 表 8、2025 表 10 / 11），同 {@link Hj212Flags#name}
      */
     public static String flagName(String flag, int version) {
-        if (version >= Hj212Packet.VERSION_2025 && "B".equals(flag)) {
-            return "闷炉";
-        }
-        return flagName(flag);
+        return Hj212Flags.name(flag, version, Hj212Flags.Medium.OTHER);
     }
 
+    /**
+     * 不分版本的简称（B 一律叫通讯异常，T 叫超限）
+     *
+     * @deprecated B、T、F 在两版里叫法不同，用 {@link Hj212Flags#name(String, int, Hj212Flags.Medium)}
+     */
+    @Deprecated
     public static String flagName(String flag) {
         if (flag == null) {
             return "未标记";

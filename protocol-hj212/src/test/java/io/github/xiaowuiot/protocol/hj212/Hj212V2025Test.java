@@ -330,7 +330,9 @@ class Hj212V2025Test {
     @Test
     void flagsAndCodes() {
         assertEquals("闷炉", Hj212Commands.flagName("B", Hj212Packet.VERSION_2025));
-        assertEquals("通讯异常", Hj212Commands.flagName("B", Hj212Packet.VERSION_2017));
+        // 按版本取名称用原文叫法（2017 表 8）；不分版本的旧方法仍叫通讯异常
+        assertEquals("与数采仪通讯异常", Hj212Commands.flagName("B", Hj212Packet.VERSION_2017));
+        assertEquals("通讯异常", Hj212Commands.flagName("B"));
         assertEquals("关键工况参数故障", Hj212Commands.flagName("Td", Hj212Packet.VERSION_2025));
         assertEquals("冷启动", Hj212Commands.flagName("Stc", Hj212Packet.VERSION_2025));
         assertTrue(Hj212Commands.isValidFlag("Sr"));
