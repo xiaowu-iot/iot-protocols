@@ -519,7 +519,14 @@ flowchart TD
 
 ### 6. GB/T 32960 新能源车 / HJ 1239 重型车排放 / HJ 1322 非道路移动机械
 
-GB/T 32960 和 HJ 1239 帧格式相同（`##` + 命令 + 应答标志 + VIN + 加密方式 + 长度 + 数据 + BCC），各开一个端口；HJ 1322 见本节最后。
+三个标准切包方式一样（`##` 开头、按长度切包、BCC 校验，24 字节头），各开一个端口，帧头有两种排布：
+
+```
+GB/T 32960       ：## | 命令标识 1 | 应答标志 1 | VIN 17 | 加密方式 1 | 长度 WORD | 数据单元 | BCC
+HJ 1239 / HJ 1322：## | 命令单元 1 | VIN / 机械环保代码 MEIN 17 | 终端软件版本号 1 | 加密方式 1 | 长度 WORD | 数据单元 | BCC
+```
+
+HJ 1239 / HJ 1322 的帧头按 GB 17691—2018 附录 Q 表 Q.2（`GbFrame.Header.GB17691`），没有应答标志。
 
 ```mermaid
 sequenceDiagram
@@ -530,7 +537,7 @@ sequenceDiagram
     V->>P: 0x01 车辆登入（采集时间、流水号、ICCID）
     P-->>V: 0x01 应答标志 01 成功（带回请求的时间）
     loop 每 10~30 秒
-        V->>P: 0x02 实时信息上报（整车、电机、位置、极值、报警、单体电压、温度 / OBD、数据流）
+        V->>P: 0x02 实时信息上报（整车、电机、位置、极值、报警、单体电压、温度）
         Note over P: 不应答，按信息类型逐个解析，自定义类型按长度跳过
     end
     V->>P: 0x03 补发信息上报（盲区数据）
@@ -542,29 +549,13 @@ sequenceDiagram
     P-->>V: 0x04 成功
 ```
 
-应答标志：0xFE 表示请求，0x01 成功、0x02 错误、0x03 VIN 重复。按 VIN 和车辆档案对应，同一辆车的 808 定位和 32960 数据合在一起。
+上图是 GB/T 32960。应答标志：0xFE 表示请求，0x01 成功、0x02 错误、0x03 VIN 重复。按 VIN 和车辆档案对应，同一辆车的 808 定位和 32960 数据合在一起。
 
-接入服务 `Gb32960Server`，用法和 `Jt808Server` 一样（端口、空闲超时、连接上限、监听器、`loginFilter` 登入校验），HJ 1239 用同一个类：
+接入服务 `Gb32960Server`，用法和 `Jt808Server` 一样（端口、空闲超时、连接上限、监听器、`loginFilter` 登入校验），三个标准用同一个类：
 
 ```java
 Gb32960Server gb = Gb32960Server.builder().port(32960).loginFilter((vin, f) -> 档案里有).listener((session, frame) -> ...).build();
 Gb32960Server hj = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1239).port(1239).listener(...).build();
-```
-
-登入后才有会话（按 VIN）；登入、登出、心跳、校时在监听器返回的 future 成功后应答，失败不回、等终端重发。
-编码：`GbFrameEncoder`，数据单元 `Gb32960.Login` / `Logout` / `heartbeat()` / `TimeSync`、`Hj1239.Login`。
-
-**HJ 1322 非道路移动机械**（HJ 1322—2023 附录 C）也用 `Gb32960Server`，切包、BCC 和上面一样，帧头是 GB 17691 的排布：
-
-```
-起始符 ## | 命令单元 1 | 机械环保代码 MEIN 17 | 终端软件版本号 1 | 数据加密方式 1 | 数据单元长度 WORD | 数据单元 | BCC
-```
-
-没有应答标志，平台对终端不应答（标准规定终端除激活结果外不接收指令）。命令：0x01 机械登入、0x02 实时信息、0x03 补传信息、0x04 机械登出、
-0x05 拆除报警、0x06 终端校时、0x07 激活信息、0x08 激活结果应答（下行，国家平台发）。实时信息是「发送时间 + 流水号 + 定位信息 9 字节 +
-[信息类型 + 采集时间 + 信息体] × m + 签名」，信息类型 0x01 排放控制诊断、0x02 DPF/SCR 数据流（带 EGR 阀开度）、0x03 TWC 数据流、0x04 统计值。
-
-```java
 Gb32960Server mach = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1322).port(1322).listener((session, frame) -> {
     if (frame.command == Hj1322.REALTIME) {
         Hj1322.Realtime r = Hj1322.Realtime.decode(frame.data);   // r.position、r.stream.noxDown、r.stats.avgPower ……
@@ -573,7 +564,19 @@ Gb32960Server mach = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ132
 }).build();
 ```
 
-会话按 MEIN 区分，`frame.version` 是终端软件版本号。无效值（0xFF / 0xFFFF）解出来是 `null`。自己解析帧用 `new GbFrameDecoder(GbFrame.Header.GB17691)`，构造用 `GbFrame.gb17691(...)`。
+登入后才有会话（按 VIN / MEIN）。GB/T 32960 的登入、登出、心跳、校时在监听器返回的 future 成功后应答，失败不回、等终端重发；
+HJ 1239 / HJ 1322 没有应答标志，只有校时回平台当前时间，登出处理成功后结束会话。
+
+| | HJ 1239（HJ 1239.3—2021） | HJ 1322（HJ 1322—2023 附录 C） |
+|---|---|---|
+| 识别码 | VIN | 机械环保代码 MEIN |
+| 命令 | 0x01 登入、0x02 实时、0x03 补传、0x04 登出、0x05 校时、0x06 拆除报警、0x07 激活、0x08 激活应答（下行） | 0x01 登入、0x02 实时、0x03 补传、0x04 登出、0x05 拆除报警、0x06 校时、0x07 激活、0x08 激活结果应答（下行） |
+| 实时信息 | 发送时间 + 流水号 + [信息类型 + 采集时间 + 信息体] × m + 签名 | 发送时间 + 流水号 + 定位信息 9 字节 + [信息类型 + 采集时间 + 信息体] × m + 签名 |
+| 信息类型 | 0x01 OBD、0x02 DPF/SCR（含位置、里程）、0x03 / 0x05 TWC（无 / 有 NOx 传感器）、0x04 混动、0x80 补充数据流 | 0x01 排放控制诊断、0x02 DPF/SCR（含 EGR 阀开度）、0x03 TWC、0x04 统计值 |
+| 定位状态位 | bit1 南纬、bit2 西经 | bit1 西经、bit2 南纬、bit3 终端与机械断开 |
+
+数据单元 `Gb32960.Login` / `Logout` / `heartbeat()` / `TimeSync`、`Hj1239.Login` / `Realtime` / `RemovalAlarm` / `Activation`、`Hj1322.*`。
+无效值（0xFF / 0xFFFF）解出来是 `null`。自己解析 GB 17691 帧头用 `new GbFrameDecoder(GbFrame.Header.GB17691)`，构造用 `GbFrame.gb17691(...)`；编码器 `GbFrameEncoder` 两种帧头通用。
 
 ### 7. GB/T 28181 视频监控联网（信令）
 

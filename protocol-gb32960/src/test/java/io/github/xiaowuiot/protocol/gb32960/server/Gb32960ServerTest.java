@@ -107,27 +107,32 @@ class Gb32960ServerTest {
     }
 
     @Test
-    void hj1239SharesTheServer() {
+    void hj1239UsesGb17691HeaderAndRepliesOnlyTimeSync() {
         Gb32960Server server = builder().dialect(Gb32960Server.Dialect.HJ1239).build();
         EmbeddedChannel ch = channel(server);
-        GbFrame r = send(ch, new GbFrame(Hj1239.LOGIN, GbFrame.CMD, VIN, GbFrame.PLAIN, Hj1239.Login.encode(T, 9, "89860000000000000009")));
-        assertEquals(GbFrame.OK, r.response);
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1239.LOGIN, VIN, 5, GbFrame.PLAIN, Hj1239.Login.encode(T, 9, "89860000000000000009"))),
+                "GB 17691 帧头没有应答标志，登入不应答");
         assertNotNull(server.getSessions().get(VIN));
         assertEquals("hj1239", server.getSessions().get(VIN).getProtocol());
         Hj1239.Login back = Hj1239.Login.decode(received.get(0).data);
         assertEquals(9, back.serial);
         assertEquals("89860000000000000009", back.iccid);
 
-        GbFrame sync = send(ch, new GbFrame(Hj1239.TIME_SYNC, GbFrame.CMD, VIN, GbFrame.PLAIN, Gb32960.TimeSync.request()));
+        GbFrame sync = sendGb17691(ch, GbFrame.gb17691(Hj1239.TIME_SYNC, VIN, 5, GbFrame.PLAIN, new byte[0]));
+        assertEquals(Hj1239.TIME_SYNC, sync.command);
+        assertEquals(VIN, sync.vin);
+        assertEquals(5, sync.version, "带回终端的软件版本号");
         assertEquals(PLATFORM_NOW, Gb32960.TimeSync.decode(sync.data));
-        // HJ 1239 没有 0x07 心跳：交给监听器，不应答
-        assertNull(send(ch, new GbFrame(0x07, GbFrame.CMD, VIN, GbFrame.PLAIN, new byte[0])));
-        assertEquals(3, received.size());
+        // 0x07 是激活信息：交给监听器，不应答
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1239.ACTIVATION, VIN, 5, GbFrame.PLAIN, new byte[0])));
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1239.LOGOUT, VIN, 5, GbFrame.PLAIN, Gb32960.Logout.encode(T, 9))));
+        assertNull(server.getSessions().get(VIN), "登出后结束会话");
+        assertEquals(4, received.size());
         ch.finishAndReleaseAll();
     }
 
     @Test
-    void hj1322UsesGb17691HeaderAndNeverReplies() {
+    void hj1322UsesGb17691HeaderAndRepliesOnlyTimeSync() {
         Gb32960Server server = Gb32960Server.builder().port(0).clock(CLOCK).dialect(Gb32960Server.Dialect.HJ1322)
                 .loginFilter((mein, f) -> mein.startsWith("MEIN"))
                 .listener((session, frame) -> {
@@ -153,7 +158,9 @@ class Gb32960ServerTest {
         assertEquals("hj1322", server.getSessions().get(mein).getProtocol());
         assertEquals(3, received.get(0).version);
         assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.REALTIME, mein, 3, GbFrame.PLAIN, rt.encode())));
-        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.TIME_SYNC, mein, 3, GbFrame.PLAIN, new byte[0])), "校时也不应答");
+        GbFrame sync = sendGb17691(ch, GbFrame.gb17691(Hj1322.TIME_SYNC, mein, 3, GbFrame.PLAIN, new byte[0]));
+        assertEquals(Hj1322.TIME_SYNC, sync.command);
+        assertEquals(PLATFORM_NOW, Gb32960.TimeSync.decode(sync.data), "校时回平台当前时间");
         assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.LOGOUT, mein, 3, GbFrame.PLAIN, Gb32960.Logout.encode(T, 9))));
         assertNull(server.getSessions().get(mein), "登出后结束会话");
         assertEquals(4, received.size());
@@ -198,6 +205,21 @@ class Gb32960ServerTest {
         } finally {
             server.stop();
         }
+    }
+
+    /**
+     * GB 17691 帧头：终端发一帧，返回平台的应答（没有应答返回 null）
+     */
+    private static GbFrame sendGb17691(EmbeddedChannel ch, GbFrame frame) {
+        ByteBuf out = sendRaw(ch, frame);
+        if (out == null) {
+            return null;
+        }
+        EmbeddedChannel dec = new EmbeddedChannel(new GbFrameDecoder(GbFrame.Header.GB17691));
+        dec.writeInbound(out);
+        GbFrame reply = dec.readInbound();
+        dec.finishAndReleaseAll();
+        return reply;
     }
 
     /**

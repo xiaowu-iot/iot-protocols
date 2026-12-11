@@ -9,7 +9,6 @@ import io.github.xiaowuiot.protocol.codec.inspect.ObjectFields;
 import io.github.xiaowuiot.protocol.codec.inspect.ProtocolInspector;
 import io.github.xiaowuiot.protocol.gb32960.Gb32960;
 import io.github.xiaowuiot.protocol.gb32960.GbFrame;
-import io.github.xiaowuiot.protocol.gb32960.Hj1239;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
@@ -23,77 +22,63 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * GB/T 32960 和 HJ 1239 的报文解析器：两个标准帧格式一样（## 开头、按长度切包、BCC 校验），命令和数据单元不同，
- * 所以同一个类按标准各建一个实例。光看帧分不出是哪个标准，自动识别时 32960 优先，HJ 1239 的报文需要手动选协议。
+ * GB/T 32960 的报文解析器。HJ 1239、HJ 1322 切包方式一样，但帧头是 GB 17691 的排布，见 {@link Gb17691Inspector}；
+ * 自动识别看第 3 字节是不是应答标志（0xFE、0x01~0x03）。
  */
 public class GbInspector implements ProtocolInspector {
 
-    private static final Map<Integer, String> GB_CMDS = new LinkedHashMap<>();
-    private static final Map<Integer, String> HJ_CMDS = new LinkedHashMap<>();
+    private static final Map<Integer, String> CMDS = new LinkedHashMap<>();
     private static final Map<Integer, String> RESPONSES = new LinkedHashMap<>();
 
     static {
-        GB_CMDS.put(Gb32960.LOGIN, "车辆登入");
-        GB_CMDS.put(Gb32960.REALTIME, "实时信息上报");
-        GB_CMDS.put(Gb32960.REISSUE, "补发信息上报");
-        GB_CMDS.put(Gb32960.LOGOUT, "车辆登出");
-        GB_CMDS.put(Gb32960.PLATFORM_LOGIN, "平台登入");
-        GB_CMDS.put(Gb32960.PLATFORM_LOGOUT, "平台登出");
-        GB_CMDS.put(Gb32960.HEARTBEAT, "心跳");
-        GB_CMDS.put(Gb32960.TIME_SYNC, "终端校时");
-        HJ_CMDS.put(Hj1239.LOGIN, "车辆登入");
-        HJ_CMDS.put(Hj1239.REALTIME, "实时信息上报");
-        HJ_CMDS.put(Hj1239.REISSUE, "补发信息上报");
-        HJ_CMDS.put(Hj1239.LOGOUT, "车辆登出");
-        HJ_CMDS.put(Hj1239.TIME_SYNC, "终端校时");
+        CMDS.put(Gb32960.LOGIN, "车辆登入");
+        CMDS.put(Gb32960.REALTIME, "实时信息上报");
+        CMDS.put(Gb32960.REISSUE, "补发信息上报");
+        CMDS.put(Gb32960.LOGOUT, "车辆登出");
+        CMDS.put(Gb32960.PLATFORM_LOGIN, "平台登入");
+        CMDS.put(Gb32960.PLATFORM_LOGOUT, "平台登出");
+        CMDS.put(Gb32960.HEARTBEAT, "心跳");
+        CMDS.put(Gb32960.TIME_SYNC, "终端校时");
         RESPONSES.put(GbFrame.CMD, "命令（请求）");
         RESPONSES.put(GbFrame.OK, "成功");
         RESPONSES.put(GbFrame.ERROR, "错误");
         RESPONSES.put(GbFrame.VIN_DUPLICATE, "VIN 重复");
     }
 
-    private final boolean hj;
-
-    /** GB/T 32960 */
-    public GbInspector() {
-        this(false);
-    }
-
-    protected GbInspector(boolean hj) {
-        this.hj = hj;
-    }
-
     public static GbInspector gb32960() {
-        return new GbInspector(false);
+        return new GbInspector();
     }
 
-    public static GbInspector hj1239() {
+    public static ProtocolInspector hj1239() {
         return new Hj1239Inspector();
     }
 
-    private Map<Integer, String> cmds() {
-        return hj ? HJ_CMDS : GB_CMDS;
+    public static ProtocolInspector hj1322() {
+        return new Hj1322Inspector();
+    }
+
+    private static Map<Integer, String> cmds() {
+        return CMDS;
     }
 
     @Override
     public String id() {
-        return hj ? "hj1239" : "gb32960";
+        return "gb32960";
     }
 
     @Override
     public String name() {
-        return hj ? "HJ 1239" : "GB/T 32960";
+        return "GB/T 32960";
     }
 
     @Override
     public String standard() {
-        return hj ? "HJ 1239-2021" : "GB/T 32960.3-2016";
+        return "GB/T 32960.3-2016";
     }
 
     @Override
     public String description() {
-        return hj ? "重型柴油车排放远程监控：OBD 故障、NOx 浓度、SCR 温度、尿素余量，TCP 直连，帧格式和 GB/T 32960 相同"
-                : "电动汽车远程服务与管理：整车、驱动电机、电池单体电压和温度、报警，TCP 直连，## 开头、按长度切包、BCC 校验";
+        return "电动汽车远程服务与管理：整车、驱动电机、电池单体电压和温度、报警，TCP 直连，## 开头、按长度切包、BCC 校验";
     }
 
     @Override
@@ -106,10 +91,12 @@ public class GbInspector implements ProtocolInspector {
             int len = ((data[start + 22] & 0xFF) << 8) | (data[start + 23] & 0xFF);
             int total = GbFrame.HEADER_LENGTH + len + 1;
             if (data.length - start >= total && bcc(data, start + 2, start + total - 1) == (data[start + total - 1] & 0xFF)) {
-                return hj ? 90 : 95;
+                int resp = data[start + 3] & 0xFF;
+                // 第 3 字节不是应答标志，多半是 GB 17691 帧头（HJ 1239 / HJ 1322）
+                return resp == GbFrame.CMD || (resp >= GbFrame.OK && resp <= GbFrame.VIN_DUPLICATE) ? 95 : 40;
             }
         }
-        return hj ? 30 : 35;
+        return 35;
     }
 
     static int indexOfStart(byte[] d, int from) {
@@ -207,7 +194,7 @@ public class GbInspector implements ProtocolInspector {
             }
             boolean realtime = cmd == 0x02 || cmd == 0x03;
             if (realtime) {
-                Object obj = hj ? Hj1239.Realtime.decode(d) : Gb32960.Realtime.decode(d);
+                Object obj = Gb32960.Realtime.decode(d);
                 time(r, body, "数据采集时间");
                 Field tree = ObjectFields.of("数据单元", obj);
                 Field items = new Field("信息体（解码结果）", -1, 0, "", null);
@@ -219,7 +206,7 @@ public class GbInspector implements ProtocolInspector {
                 time(r, body, "数据采集时间");
                 r.u16(body, "登入流水号", null);
                 r.string(body, "ICCID", 20, StandardCharsets.US_ASCII);
-                if (!hj && r.remaining() >= 2) {
+                if (r.remaining() >= 2) {
                     int n = r.peekU8(r.position());
                     r.u8(body, "可充电储能子系统数", null);
                     int m = r.peekU8(r.position());
@@ -235,7 +222,7 @@ public class GbInspector implements ProtocolInspector {
                 r.u16(body, "登出流水号", null);
                 return;
             }
-            if (!hj && (cmd == Gb32960.PLATFORM_LOGIN || cmd == Gb32960.PLATFORM_LOGOUT)) {
+            if (cmd == Gb32960.PLATFORM_LOGIN || cmd == Gb32960.PLATFORM_LOGOUT) {
                 time(r, body, "时间");
                 r.u16(body, "流水号", null);
                 if (cmd == Gb32960.PLATFORM_LOGIN) {
@@ -269,9 +256,9 @@ public class GbInspector implements ProtocolInspector {
         List<MessageInfo> list = new ArrayList<>();
         for (Map.Entry<Integer, String> e : cmds().entrySet()) {
             int c = e.getKey();
-            boolean down = hj ? c == Hj1239.TIME_SYNC : c == Gb32960.TIME_SYNC;
+            boolean down = c == Gb32960.TIME_SYNC;
             list.add(new MessageInfo(String.format("0x%02X", c), e.getValue(), down ? "down" : "up", true,
-                    c == 0x01 || c == 0x04 || (!hj && c == Gb32960.HEARTBEAT)));
+                    c == 0x01 || c == 0x04 || c == Gb32960.HEARTBEAT));
         }
         return list;
     }
@@ -288,10 +275,8 @@ public class GbInspector implements ProtocolInspector {
                 .input("vin", "VIN", "text", "LDEMO000000000001", "17 位")
                 .input("time", "登出时间", "time", "", "空着用当前时间")
                 .input("serial", "登出流水号", "number", "1", ""));
-        if (!hj) {
-            list.add(new BuildTemplate("0x07", "心跳", "up")
-                    .input("vin", "VIN", "text", "LDEMO000000000001", "17 位"));
-        }
+        list.add(new BuildTemplate("0x07", "心跳", "up")
+                .input("vin", "VIN", "text", "LDEMO000000000001", "17 位"));
         return list;
     }
 
@@ -309,7 +294,7 @@ public class GbInspector implements ProtocolInspector {
             GbFrame.writeTime(b, time);
             b.writeShort(serial);
             data = ByteBufUtil.getBytes(b);
-        } else if (cmd == Gb32960.HEARTBEAT && !hj) {
+        } else if (cmd == Gb32960.HEARTBEAT) {
             data = new byte[0];
         } else {
             throw new UnsupportedOperationException(name() + " 不支持构造 " + messageId);

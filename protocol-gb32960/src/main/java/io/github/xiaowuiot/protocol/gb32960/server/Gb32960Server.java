@@ -23,8 +23,8 @@ import java.util.function.Consumer;
  * Gb32960Server mach = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1322).port(1322).listener(...).build();
  * </pre>
  * 流水线：读空闲检测 → "##" + 长度切包、BCC 校验 → 业务处理。登入（0x01）建会话，会话按 VIN（HJ 1322 是 MEIN）区分；
- * 登入、登出、心跳、校时在监听器处理成功后回应答（校时带平台当前北京时间），实时、补发信息不应答。
- * HJ 1322 的帧头没有应答标志，所有命令都不应答，登出在监听器处理成功后结束会话。
+ * GB/T 32960：登入、登出、心跳、校时在监听器处理成功后回应答（校时带平台当前北京时间），实时、补发信息不应答。
+ * HJ 1239 / HJ 1322 用 GB 17691 帧头，没有应答标志：只有校时回平台当前时间，其他命令不应答，登出在监听器处理成功后结束会话。
  * 下发命令用 {@code session.write(new GbFrame(...))}，流水线上有 {@link GbFrameEncoder}。
  */
 public class Gb32960Server {
@@ -34,9 +34,9 @@ public class Gb32960Server {
      */
     public enum Dialect {
         GB32960("gb32960", "GB/T 32960 接入服务", GbFrame.Header.GB32960, Gb32960.LOGIN, Gb32960.LOGOUT, Gb32960.HEARTBEAT, Gb32960.TIME_SYNC),
-        /** HJ 1239 没有单独的心跳命令（以标准原文为准） */
-        HJ1239("hj1239", "HJ 1239 接入服务", GbFrame.Header.GB32960, Hj1239.LOGIN, Hj1239.LOGOUT, -1, Hj1239.TIME_SYNC),
-        /** HJ 1322 非道路移动机械：GB 17691 帧头（没有应答标志），平台不回任何应答，会话按机械环保代码 MEIN 区分 */
+        /** HJ 1239 重型车：GB 17691 帧头（没有应答标志），没有单独的心跳命令 */
+        HJ1239("hj1239", "HJ 1239 接入服务", GbFrame.Header.GB17691, Hj1239.LOGIN, Hj1239.LOGOUT, -1, Hj1239.TIME_SYNC),
+        /** HJ 1322 非道路移动机械：GB 17691 帧头（没有应答标志），会话按机械环保代码 MEIN 区分 */
         HJ1322("hj1322", "HJ 1322 接入服务", GbFrame.Header.GB17691, Hj1322.LOGIN, Hj1322.LOGOUT, -1, Hj1322.TIME_SYNC);
 
         final String protocol;
@@ -67,8 +67,8 @@ public class Gb32960Server {
             return header;
         }
 
-        /** 平台是否回应答（GB 17691 帧头没有应答标志，不回） */
-        public boolean replies() {
+        /** 帧头有没有应答标志（GB/T 32960 有；GB 17691 没有，平台只回校时） */
+        public boolean hasResponseFlag() {
             return header == GbFrame.Header.GB32960;
         }
     }

@@ -1,7 +1,9 @@
 package io.github.xiaowuiot.protocol.gb32960.inspect;
 
 import io.github.xiaowuiot.protocol.codec.inspect.Frame;
+import io.github.xiaowuiot.protocol.codec.inspect.ProtocolInspector;
 import io.github.xiaowuiot.protocol.gb32960.GbFrame;
+import io.github.xiaowuiot.protocol.gb32960.Hj1239;
 import io.github.xiaowuiot.protocol.gb32960.Hj1322;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
@@ -60,5 +62,38 @@ class Hj1322InspectorTest {
         bad[bad.length - 1] ^= 0x01;
         assertFalse(hj.inspect(bad).get(0).getProblems().isEmpty());
         assertEquals(8, hj.messages().size());
+    }
+
+    @Test
+    void tellsHj1239AndHj1322Apart() {
+        ProtocolInspector hj1239 = GbInspector.hj1239();
+        // HJ 1322 实时信息：流水号后面是 9 字节定位信息
+        Hj1322.Realtime m = new Hj1322.Realtime();
+        m.time = LocalDateTime.of(2026, 12, 11, 8, 30);
+        m.position = Hj1322.Position.of(113.9, 22.5);
+        m.stream = new Hj1322.Stream();
+        byte[] machine = wire(GbFrame.gb17691(Hj1322.REALTIME, "MEIN0000000000001", 1, GbFrame.PLAIN, m.encode()));
+        assertTrue(hj.detect(machine) > hj1239.detect(machine));
+        // HJ 1239 实时信息：流水号后面直接是信息类型
+        Hj1239.Realtime v = new Hj1239.Realtime();
+        v.time = m.time;
+        v.stream = new Hj1239.Stream();
+        byte[] vehicle = wire(GbFrame.gb17691(Hj1239.REALTIME, "LDEMO000000000001", 1, GbFrame.PLAIN, v.encode()));
+        assertTrue(hj1239.detect(vehicle) > hj.detect(vehicle));
+        // 校时：HJ 1239 是 0x05，HJ 1322 的 0x05 是拆除报警
+        byte[] sync1239 = wire(GbFrame.gb17691(Hj1239.TIME_SYNC, "LDEMO000000000001", 1, GbFrame.PLAIN, new byte[0]));
+        assertTrue(hj1239.detect(sync1239) > hj.detect(sync1239));
+        assertTrue(hj1239.detect(sync1239) > GbInspector.gb32960().detect(sync1239));
+
+        Frame f = hj1239.inspect(vehicle).get(0);
+        assertTrue(f.getProblems().isEmpty(), f.getProblems().toString());
+        assertEquals("实时信息", f.getMessageName());
+        assertEquals("车辆识别号（VIN）", f.getFields().get(0).getChildren().get(2).getName());
+    }
+
+    private static byte[] wire(GbFrame frame) {
+        ByteBuf out = Unpooled.buffer();
+        frame.encode(out);
+        return ByteBufUtil.getBytes(out);
     }
 }

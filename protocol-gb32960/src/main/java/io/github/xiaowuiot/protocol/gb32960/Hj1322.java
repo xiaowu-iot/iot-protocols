@@ -3,6 +3,14 @@ package io.github.xiaowuiot.protocol.gb32960;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.ascii;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.nullIfFe;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.readSignature;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.u;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.ui;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.w;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.writeSignature;
+
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -22,7 +30,7 @@ import java.util.List;
  * </pre>
  * 和 HJ 1239 的区别：0x05/0x06 命令互换（这里 0x05 是拆除报警、0x06 是校时）；位置在信息体外面、没有累计里程；
  * 定位状态位 bit1 是东西经、bit2 是南北纬（HJ 1239 反过来）；0x04 是统计值而不是混动数据流。
- * 平台对终端不应答（标准规定终端除激活结果应答外不接收指令），激活结果由国家平台下发。
+ * 帧头没有应答标志，平台只对终端校时回平台当前时间（{@code Gb32960Server}），其他命令不应答；激活结果由国家平台下发。
  * 字段的分辨率和偏移量按标准实现，无效值（0xFF / 0xFFFF / 0xFFFFFFFF）解出来是 null。
  */
 public final class Hj1322 {
@@ -374,17 +382,10 @@ public final class Hj1322 {
                 b.readerIndex(end);
             }
             // 签名：R 长度 1 | R | S 长度 1 | S，刚好到数据单元末尾才算
-            if (b.readableBytes() >= 2) {
-                int at = b.readerIndex();
-                int rl = b.getUnsignedByte(at);
-                if (b.readableBytes() >= 2 + rl) {
-                    int sl = b.getUnsignedByte(at + 1 + rl);
-                    if (b.readableBytes() == 2 + rl + sl) {
-                        r.signR = new byte[rl];
-                        r.signS = new byte[sl];
-                        b.skipBytes(1).readBytes(r.signR).skipBytes(1).readBytes(r.signS);
-                    }
-                }
+            byte[][] sign = readSignature(b);
+            if (sign != null) {
+                r.signR = sign[0];
+                r.signS = sign[1];
             }
             r.unparsed = b.readableBytes();
             return r;
@@ -447,9 +448,7 @@ public final class Hj1322 {
                 GbFrame.writeTime(b, stats.time != null ? stats.time : time);
                 stats.write(b);
             }
-            if (signR != null && signS != null) {
-                b.writeByte(signR.length).writeBytes(signR).writeByte(signS.length).writeBytes(signS);
-            }
+            writeSignature(b, signR, signS);
             return Gb32960.bytes(b);
         }
     }
@@ -512,17 +511,10 @@ public final class Hj1322 {
             a.chipId = ascii(b, 16);
             a.publicKey = ascii(b, 64);
             a.mein = ascii(b, 17);
-            if (b.readableBytes() >= 2) {
-                int rl = b.readUnsignedByte();
-                if (b.readableBytes() >= rl + 1) {
-                    a.signR = new byte[rl];
-                    b.readBytes(a.signR);
-                    int sl = b.readUnsignedByte();
-                    if (b.readableBytes() >= sl) {
-                        a.signS = new byte[sl];
-                        b.readBytes(a.signS);
-                    }
-                }
+            byte[][] sign = readSignature(b);
+            if (sign != null) {
+                a.signR = sign[0];
+                a.signS = sign[1];
             }
             return a;
         }
@@ -535,17 +527,10 @@ public final class Hj1322 {
                 Gb32960.writeAscii(b, publicKey, 64);
             }
             Gb32960.writeAscii(b, mein, 17);
-            if (!positioningTerminal && signR != null && signS != null) {
-                b.writeByte(signR.length).writeBytes(signR).writeByte(signS.length).writeBytes(signS);
+            if (!positioningTerminal) {
+                writeSignature(b, signR, signS);
             }
             return Gb32960.bytes(b);
-        }
-
-        private static String ascii(ByteBuf b, int n) {
-            if (b.readableBytes() < n) {
-                n = b.readableBytes();
-            }
-            return b.readCharSequence(n, StandardCharsets.US_ASCII).toString().replace("\0", "").trim();
         }
     }
 
@@ -567,42 +552,5 @@ public final class Hj1322 {
         public static byte[] encode(int status, int info) {
             return new byte[]{(byte) status, (byte) info};
         }
-    }
-
-    // ---- 带无效值的读写：BYTE 0xFF、WORD 0xFFFF 表示无效 ----
-
-    private static Double w(ByteBuf b, double res, double off) {
-        int v = b.readUnsignedShort();
-        return v == 0xFFFF ? null : round(v * res + off);
-    }
-
-    private static Double u(ByteBuf b, double res, double off) {
-        int v = b.readUnsignedByte();
-        return v == 0xFF ? null : round(v * res + off);
-    }
-
-    private static Integer ui(ByteBuf b, int off) {
-        int v = b.readUnsignedByte();
-        return v == 0xFF ? null : v + off;
-    }
-
-    private static void w(ByteBuf b, Double v, double res, double off) {
-        b.writeShort(v == null ? 0xFFFF : (int) Math.round((v - off) / res));
-    }
-
-    private static void u(ByteBuf b, Double v, double res, double off) {
-        b.writeByte(v == null ? 0xFF : (int) Math.round((v - off) / res));
-    }
-
-    private static void ui(ByteBuf b, Integer v, int off) {
-        b.writeByte(v == null ? 0xFF : v - off);
-    }
-
-    private static Integer nullIfFe(int v) {
-        return v == 0xFE ? null : v;
-    }
-
-    private static double round(double v) {
-        return Math.round(v * 100_000) / 100_000.0;
     }
 }

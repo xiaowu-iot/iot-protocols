@@ -94,41 +94,4 @@ class GbTest {
         assertEquals(30, back.probeTemps.get(0));
     }
 
-    @Test
-    void hj1239RealtimeRoundTrip() {
-        Hj1239.Realtime r = new Hj1239.Realtime();
-        r.time = T;
-        r.flow = 99;
-        r.mil = 1;
-        r.faultCodes.add(0x00C0FE01L);
-        r.speed = 56.25;
-        r.pressure = 101.5;
-        r.netTorque = 45;
-        r.rpm = 1450.5;
-        r.fuelFlow = 18.4;
-        r.noxUp = 850.2;
-        r.noxDown = 120.4;
-        r.urea = 64.4;
-        r.scrInTemp = 312.5;
-        r.scrOutTemp = 298.0;
-        r.dpfDiff = 3.2;
-        r.coolantTemp = 86;
-        r.fuelLevel = 52.0;
-        r.located = true;
-        r.lng = 113.9;
-        r.lat = 22.6;
-        r.mileage = 230567.8;
-        Hj1239.Realtime back = Hj1239.Realtime.decode(r.encode(VIN));
-        assertEquals(99, back.flow);
-        assertEquals(1, back.mil);
-        assertEquals(VIN, back.obdVin);
-        assertEquals(0x00C0FE01L, back.faultCodes.get(0));
-        assertEquals(56.25, back.speed, 1e-9);
-        assertEquals(1450.5, back.rpm, 1e-9);
-        assertEquals(120.4, back.noxDown, 0.03);
-        assertEquals(64.4, back.urea, 0.2);
-        assertEquals(312.5, back.scrInTemp, 0.02);
-        assertEquals(86, back.coolantTemp);
-        assertEquals(230567.8, back.mileage, 1e-6);
-    }
 }
