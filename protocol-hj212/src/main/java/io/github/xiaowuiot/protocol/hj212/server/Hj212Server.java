@@ -170,6 +170,7 @@ public class Hj212Server {
         private final boolean autoTimeSync;
         private static final io.netty.util.AttributeKey<String> PW_FAILED = io.netty.util.AttributeKey.valueOf("hj212.pwFailed");
         private static final RateLimitedLog SWITCH_LOG = new RateLimitedLog(log, 5000);
+        private static final RateLimitedLog PASSWORD_LOG = new RateLimitedLog(log, 5000);
         private volatile boolean lockIdentity = true;
         private volatile AckPolicy ackPolicy = AckPolicy.STANDARD;
         private volatile UnactivatedPolicy unactivatedPolicy = UnactivatedPolicy.DROP;
@@ -202,9 +203,10 @@ public class Hj212Server {
             boolean activationReply = received.getMn().equals(expectedMn)
                     && (Hj212Commands.REQUEST_ACK.equals(received.getCn()) || Hj212Commands.EXEC_RESULT.equals(received.getCn()));
             if (!passwordChecker.test(received.getMn(), received.getPw())) {
-                log.warn("{} 设备 {} 密码错误，丢弃", ctx.channel(), received.getMn());
-                // 现场机每条数据都带密码，密码错了每条都会失败：同一条连接上同一个 MN 只记一次
+                // 现场机每条数据都带密码，密码错了每条都会失败：同一条连接上同一个 MN 只记一次；
+                // 换着 MN 发的连接每一帧都算"第一次"，日志再按时间限频，不让它把有用的日志挤掉
                 if (!java.util.Objects.equals(received.getMn(), ctx.channel().attr(PW_FAILED).getAndSet(received.getMn()))) {
+                    PASSWORD_LOG.warn("设备密码错误，丢弃", ctx.channel() + " " + received.getMn(), null);
                     sessions.authResult(PROTOCOL, ctx.channel(), received.getMn(), "密码校验", false, "密码错误");
                 }
                 return;
