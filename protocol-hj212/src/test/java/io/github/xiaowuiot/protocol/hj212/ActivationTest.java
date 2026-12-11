@@ -224,8 +224,48 @@ class ActivationTest {
             h.readData();
         }
         assertEquals(4, h.sender.pendingActivations().size());
+        assertEquals(4, h.sender.activationCount());
         String newest = last;
         assertTrue(h.sender.pendingActivations().stream().anyMatch(a -> newest.equals(a.hardwareSn())));
+        // 挤掉的是最老的：最后 4 条都在
+        for (int i = 16; i < 20; i++) {
+            String sn = String.format("6970000000001ABCDEFG%04d", i);
+            assertTrue(h.sender.pendingActivations().stream().anyMatch(a -> sn.equals(a.hardwareSn())), sn);
+        }
+    }
+
+    /**
+     * 很多条连接各发几条 1001：全表有上限，满了新的不记、也不交给激活处理器；已有的照常更新；断开的连接让出名额
+     */
+    @Test
+    void pendingActivationsTotalIsCapped() {
+        Recorder r = new Recorder();
+        DialogHarness h = harness(r);
+        h.sender.setMaxActivations(3);
+        List<EmbeddedChannel> channels = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            EmbeddedChannel c = DialogHarness.channel(h.handler);
+            channels.add(c);
+            c.writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(table("C.2").get(0).norm
+                    .replace(SN, String.format("6970000000001ABCDEFG%04d", i))), StandardCharsets.UTF_8));
+        }
+        assertEquals(3, h.sender.pendingActivations().size());
+        assertEquals(3, h.sender.activationCount());
+        assertEquals(3, r.info.size());
+        // 已经在表里的同一条连接、同一个硬件序号再发：照常更新、照常交出
+        channels.get(0).writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(table("C.2").get(0).norm
+                .replace(SN, "6970000000001ABCDEFG0000")), StandardCharsets.UTF_8));
+        assertEquals(4, r.info.size());
+        assertEquals(3, h.sender.activationCount());
+        // 断开一条：让出名额，新的能记进来
+        channels.get(1).close();
+        assertEquals(2, h.sender.activationCount());
+        channels.get(4).writeInbound(Unpooled.copiedBuffer(Hj212Format.frame(table("C.2").get(0).norm
+                .replace(SN, "6970000000001ABCDEFG0004")), StandardCharsets.UTF_8));
+        assertEquals(3, h.sender.activationCount());
+        assertTrue(h.sender.pendingActivations().stream()
+                .anyMatch(a -> "6970000000001ABCDEFG0004".equals(a.hardwareSn())));
+        channels.forEach(EmbeddedChannel::finishAndReleaseAll);
     }
 
     @Test

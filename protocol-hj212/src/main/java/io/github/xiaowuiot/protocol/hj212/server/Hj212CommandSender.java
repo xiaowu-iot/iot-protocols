@@ -520,10 +520,18 @@ public class Hj212CommandSender {
     static final AttributeKey<String> ACTIVATION_SESSION = AttributeKey.valueOf("hj212.activationSession");
 
     /**
-     * 待激活表：连接 + 硬件序号 → 数采仪。没激活的数采仪不进会话表（MN 都是空的，进了会互相顶掉）
+     * 待激活表：按连接分组，组内按硬件序号（插入顺序即先后，最老的在前）。没激活的数采仪不进会话表（MN 都是空的，
+     * 进了会互相顶掉）。组内的读写都锁这个组；收到 1001 时只动本连接的组，不用遍历全表
      */
-    private final Map<String, Hj212Activation> activations = new ConcurrentHashMap<>();
+    private final Map<Channel, java.util.LinkedHashMap<String, Hj212Activation>> activations = new ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger activationCount = new java.util.concurrent.atomic.AtomicInteger();
+    private volatile int maxActivations = DEFAULT_MAX_ACTIVATIONS;
     private volatile Hj212ActivationHandler activationHandler;
+
+    /**
+     * 待激活表全表默认最多多少条
+     */
+    public static final int DEFAULT_MAX_ACTIVATIONS = 10_000;
 
     public void setActivationHandler(Hj212ActivationHandler handler) {
         this.activationHandler = handler;
@@ -534,24 +542,52 @@ public class Hj212CommandSender {
     }
 
     /**
-     * 收到 1001（MN 为空）：记进待激活表，同一条连接、同一个硬件序号重复发的更新原记录
+     * 待激活表全表最多多少条（所有连接合计），满了新的硬件序号不再记（同一条连接上已有的照常更新）。
+     * 1001 不校验密码，开很多连接各发几条就能把表撑大，所以全表也要有上限。0 或负数按默认值
      */
-    void registerActivation(Hj212Activation a) {
-        activations.put(activationKey(a.channel(), a.hardwareSn()), a);
-        // 1001 不校验密码，一条连接换着硬件序号一直发的话待激活表会无限增长：每条连接只留最近几条
-        List<Map.Entry<String, Hj212Activation>> older = new ArrayList<>();
-        for (Map.Entry<String, Hj212Activation> e : activations.entrySet()) {
-            if (e.getValue() != a && e.getValue().channel() == a.channel()) {
-                older.add(e);
+    public void setMaxActivations(int max) {
+        this.maxActivations = max > 0 ? max : DEFAULT_MAX_ACTIVATIONS;
+    }
+
+    /**
+     * 待激活表现在有多少条（含已断开、还没清掉的）
+     */
+    public int activationCount() {
+        return activationCount.get();
+    }
+
+    /**
+     * 收到 1001（MN 为空）：记进待激活表，同一条连接、同一个硬件序号重复发的更新原记录。
+     * 1001 不校验密码，一条连接换着硬件序号一直发的话：每条连接只留最近几条，挤掉本连接最老的；全表满了不记新的。
+     * 只动这条连接自己的组，不遍历全表（在 IO 线程上，每帧 1001 都会走到）
+     *
+     * @return false 表示全表满了没有记
+     */
+    boolean registerActivation(Hj212Activation a) {
+        String key = String.valueOf(a.hardwareSn());
+        boolean[] recorded = {true};
+        activations.compute(a.channel(), (ch, group) -> {
+            java.util.LinkedHashMap<String, Hj212Activation> g = group != null ? group : new java.util.LinkedHashMap<>();
+            synchronized (g) {
+                if (g.remove(key) == null) {
+                    if (g.size() >= MAX_ACTIVATIONS_PER_CHANNEL) {
+                        // 挤掉本连接最老的一条，总数不变
+                        java.util.Iterator<Hj212Activation> it = g.values().iterator();
+                        it.next();
+                        it.remove();
+                    } else if (activationCount.get() >= maxActivations) {
+                        recorded[0] = false;
+                        return g.isEmpty() ? null : g;
+                    } else {
+                        activationCount.incrementAndGet();
+                    }
+                }
+                // 重新放进去：插入顺序就是先后
+                g.put(key, a);
+                return g;
             }
-        }
-        int excess = older.size() + 1 - MAX_ACTIVATIONS_PER_CHANNEL;
-        if (excess > 0) {
-            older.sort((x, y) -> Long.compare(x.getValue().receivedAt(), y.getValue().receivedAt()));
-            for (int i = 0; i < excess; i++) {
-                activations.remove(older.get(i).getKey(), older.get(i).getValue());
-            }
-        }
+        });
+        return recorded[0];
     }
 
     /**
@@ -563,7 +599,13 @@ public class Hj212CommandSender {
      * 连接断开：这条连接上的待激活记录清掉
      */
     void removeActivations(Channel channel) {
-        activations.values().removeIf(a -> a.channel() == channel);
+        java.util.LinkedHashMap<String, Hj212Activation> g = activations.remove(channel);
+        if (g != null) {
+            synchronized (g) {
+                activationCount.addAndGet(-g.size());
+                g.clear();
+            }
+        }
     }
 
     /**
@@ -571,12 +613,45 @@ public class Hj212CommandSender {
      */
     public Collection<Hj212Activation> pendingActivations() {
         List<Hj212Activation> out = new ArrayList<>();
-        for (Hj212Activation a : activations.values()) {
-            if (a.isConnected()) {
-                out.add(a);
+        for (java.util.LinkedHashMap<String, Hj212Activation> g : activations.values()) {
+            synchronized (g) {
+                for (Hj212Activation a : g.values()) {
+                    if (a.isConnected()) {
+                        out.add(a);
+                    }
+                }
             }
         }
         return out;
+    }
+
+    /**
+     * 待激活表里这条连接、这个硬件序号现在的那条记录
+     */
+    private Hj212Activation findActivation(Channel channel, String hardwareSn) {
+        java.util.LinkedHashMap<String, Hj212Activation> g = activations.get(channel);
+        if (g == null) {
+            return null;
+        }
+        synchronized (g) {
+            return g.get(String.valueOf(hardwareSn));
+        }
+    }
+
+    /**
+     * 赋码成功：表里还是这一条的话删掉
+     */
+    private void removeActivation(Channel channel, Hj212Activation a) {
+        String key = String.valueOf(a.hardwareSn());
+        activations.computeIfPresent(channel, (ch, g) -> {
+            synchronized (g) {
+                if (g.get(key) == a) {
+                    g.remove(key);
+                    activationCount.decrementAndGet();
+                }
+                return g.isEmpty() ? null : g;
+            }
+        });
     }
 
     /**
@@ -589,8 +664,8 @@ public class Hj212CommandSender {
      */
     public CompletableFuture<Result> activate(String hardwareSn, String newMn) {
         Hj212Activation a = null;
-        for (Hj212Activation x : activations.values()) {
-            if (x.isConnected() && hardwareSn.equals(x.hardwareSn()) && (a == null || x.receivedAt() >= a.receivedAt())) {
+        for (Hj212Activation x : pendingActivations()) {
+            if (hardwareSn.equals(x.hardwareSn()) && (a == null || x.receivedAt() >= a.receivedAt())) {
                 a = x;
             }
         }
@@ -610,8 +685,7 @@ public class Hj212CommandSender {
      */
     public CompletableFuture<Result> activate(Hj212Activation activation, String newMn) {
         // 同一条连接重发的 1001 会换成新记录，按连接 + 硬件序号取表里现在的那条
-        Hj212Activation a = activation == null ? null
-                : activations.get(activationKey(activation.channel(), activation.hardwareSn()));
+        Hj212Activation a = activation == null ? null : findActivation(activation.channel(), activation.hardwareSn());
         if (a == null || !a.isConnected()) {
             return failed(new IllegalStateException("这条记录不在待激活表里，或者连接已断开"));
         }
@@ -634,7 +708,7 @@ public class Hj212CommandSender {
             boolean ok = e == null && r.isSuccess();
             boolean temporary = channel.attr(ACTIVATION_SESSION).compareAndSet(newMn, null);
             if (ok) {
-                activations.remove(activationKey(channel, hardwareSn), a);
+                removeActivation(channel, a);
             } else if (temporary) {
                 // 现场机用新 MN 回了 9011（拒绝或者之后没有成功）：为这次赋码建的会话撤掉，
                 // 这条连接还能再赋别的 MN，现场机接着用原来的 MN 上报也能重新上线
@@ -658,10 +732,6 @@ public class Hj212CommandSender {
             }
         });
         return f;
-    }
-
-    private static String activationKey(Channel channel, String hardwareSn) {
-        return channel.id().asLongText() + "@" + Integer.toHexString(System.identityHashCode(channel)) + "/" + hardwareSn;
     }
 
     /**

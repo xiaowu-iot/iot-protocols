@@ -284,7 +284,12 @@ public class Hj212Server {
                 if (activation.hardwareSn() == null) {
                     log.warn("{} 1001 里没有硬件序号 i23005，不能激活", ctx.channel());
                 }
-                commandSender.registerActivation(activation);
+                if (!commandSender.registerActivation(activation)) {
+                    // 待激活表满了：多半是有人开很多连接刷 1001，不记、不往上交（交上去也赋不了码）
+                    UNACTIVATED_LOG.warn("待激活表已满（" + commandSender.activationCount() + "），1001 不再记录",
+                            ctx.channel().toString(), null);
+                    return;
+                }
                 Hj212ActivationHandler h = commandSender.getActivationHandler();
                 if (h != null) {
                     try {
