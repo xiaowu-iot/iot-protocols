@@ -74,6 +74,8 @@ public class Hj212Server {
                     pipeline.addLast("handler", handler);
                 },
                 () -> sessions.closeAll(PROTOCOL));
+        // 212 的原始报文里每帧都带明文访问密码 PW：默认不在内存里留一份，要用的上层显式打开
+        server.setRawRecording(b.rawRecording);
     }
 
     public static Builder builder() {
@@ -551,6 +553,16 @@ public class Hj212Server {
             return this;
         }
         private Hj212Codecs.PlaintextPolicy plaintextPolicy = Hj212Codecs.PlaintextPolicy.REJECT;
+        private boolean rawRecording;
+
+        /**
+         * 原始报文记录（{@link TcpServer#getRawRecorder()}），默认关闭：212 每帧都带明文访问密码，
+         * 上层一般有自己的报文监视，没必要在内存里再存一份。排查时要看再打开
+         */
+        public Builder rawRecording(boolean on) {
+            this.rawRecording = on;
+            return this;
+        }
 
         /**
          * 登记为必须加密（{@link Hj212Codecs.KeyLookup.Mode#REQUIRED}）的设备发来应加密却是明文的报文：

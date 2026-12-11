@@ -42,6 +42,10 @@
 - 组包器逐包交出时只记包号、不留报文（监听器覆盖了 `GroupListener.onComplete(key, parts)` 时才留），新增只给包号的回调 `onCompleted(key, pnum)`；留在内存里的报文合计设上限（默认 64 MB，`Assembler.setMaxBytes`），超了把最老的组按超时处理并计数 `hj212.split.evicted`；超时清理只看队头；
 - 已有会话的连接上联网激活：赋码中的新 MN 回 9011 / 9012 时允许换号（旧会话下线、按新 MN 上线）；赋码没成功时撤掉为激活建的会话，同一条连接可以再赋别的 MN。
 - 解密：CRC 主要由末尾几个字节决定，CP 末尾不满一组的明文没被加密时，错密钥解出的乱码 CRC 也可能对上；解出来的内容还像密文就算这把密钥不对，可选加密的设备像密文又解不开的也不再当明文收。
+- 密码错误的 WARN 日志：同一条连接同一个 MN 只记一次，换着 MN 发的再按时间限频（每 5 秒最多一条）。
+- 待激活表按连接分组，收到 1001 只动本连接的记录；全表设上限（默认 1 万条，`Hj212CommandSender.setMaxActivations`），满了新的硬件序号不记、也不交给激活处理器；`activationCount()` 查当前条数。
+- 下发命令的参数校验：`Hj212Request.param` / `params` 遇到字段名或值带 `; , = &`、回车换行等控制字符时抛 `IllegalArgumentException`（组包不转义，原样拼进去会变成另一条报文）；老的 `send(mn, cn, params, timeout)` 改为返回失败的 future；新增 `Hj212Format.isSafeField`、`checkField`。现场机校时请求里不合法的 PolId 不再照抄进 1012。`Hj212Format.format` 不做这项检查（它也用来重组收到的报文）。
+- `Hj212Server` 的原始报文记录默认关闭（每帧都带明文 PW），要用时 `Builder.rawRecording(true)`；`TcpServer` 本身的默认值不变。
 
 #### 标为过时（保留旧语义，下一个大版本删除）
 
