@@ -112,7 +112,7 @@ public class GbInspector implements ProtocolInspector {
         return hj ? 30 : 35;
     }
 
-    private static int indexOfStart(byte[] d, int from) {
+    static int indexOfStart(byte[] d, int from) {
         for (int i = from; i + 1 < d.length; i++) {
             if (d[i] == '#' && d[i + 1] == '#') {
                 return i;
@@ -121,7 +121,7 @@ public class GbInspector implements ProtocolInspector {
         return -1;
     }
 
-    private static int bcc(byte[] d, int from, int to) {
+    static int bcc(byte[] d, int from, int to) {
         int x = 0;
         for (int i = from; i < to; i++) {
             x ^= d[i];
@@ -254,7 +254,7 @@ public class GbInspector implements ProtocolInspector {
         }
     }
 
-    private static void time(FieldReader r, Field parent, String name) {
+    static void time(FieldReader r, Field parent, String name) {
         r.bytes(parent, name, 6, b -> {
             try {
                 return LocalDateTime.of(2000 + (b[0] & 0xFF), b[1], b[2], b[3], b[4], b[5]).toString().replace('T', ' ');
@@ -319,7 +319,7 @@ public class GbInspector implements ProtocolInspector {
         return ByteBufUtil.getBytes(out);
     }
 
-    private static LocalDateTime parseTime(String s) {
+    static LocalDateTime parseTime(String s) {
         if (s == null || s.trim().isEmpty()) {
             return LocalDateTime.now().withNano(0);
         }

@@ -12,7 +12,7 @@
 | `protocol-adas` | JT/T 808 主动安全（苏标基线 + 粤标等地方标准） | ADAS、DSM、胎压、盲区报警解析，报警标识号长度自动识别；报警附件服务（0x9208 / 0x1210 / 0x1211 / 0x1212 / 0x9212，按偏移拼装、缺口补传） |
 | `protocol-jt809` | JT/T 809-2011 / 2019 | 主从双链路、登录和链路保持、数据体加密、断线缓存补报、车辆注册和定位、报警、查岗督办、拍照；上级平台端 |
 | `protocol-gb19056` | GB/T 19056 | 行驶记录仪采集命令、数据块解析（经 808 的 0x8700 / 0x0700 传输） |
-| `protocol-gb32960` | GB/T 32960、HJ 1239 | 新能源车、重型车排放：帧编解码、登入登出心跳校时、实时和补发数据解析，接入服务 `Gb32960Server` |
+| `protocol-gb32960` | GB/T 32960、HJ 1239、HJ 1322 | 新能源车、重型车排放、非道路移动机械排放：帧编解码、登入登出心跳校时、实时和补发数据解析，接入服务 `Gb32960Server` |
 | `protocol-gb28181` | GB/T 28181-2016 / 2022 | 视频监控联网信令（不含媒体）：SIP 编解码（UDP / TCP）与事务、摘要认证（MD5 / SHA-256）、MANSCDP（心跳、目录分包汇总、设备信息、设备状态、云台 PTZCmd、移动位置订阅与通知）、SDP、平台端 SIP 服务 `Gb28181SipServer`；不用 JAIN-SIP，零额外依赖 |
 | `protocol-hj212` | HJ 212-2005 / 2017 / 2025 | 实时和历史数据、反控命令、CRC；2025 版 Flag 识别、SM4 解密、心跳 |
 | `protocol-slp` | SLP（示例） | 一个虚构的智能储物柜私有协议，演示怎样从零设计私有二进制协议，见 [PROTOCOL.md](protocol-slp/PROTOCOL.md) |
@@ -517,9 +517,9 @@ flowchart TD
 - **上级平台（模拟）**：`addLower(用户名, 口令, 链路参数)` 接多个下级平台，按接入码区分（加密参数各自独立）；从链路断开或连不上时通过主链路发 0x9007，并按 3、6、12……最长 60 秒退避重连；`dropDownLink` 可以模拟从链路故障。
 
 
-### 6. GB/T 32960 新能源车 / HJ 1239 重型车排放
+### 6. GB/T 32960 新能源车 / HJ 1239 重型车排放 / HJ 1322 非道路移动机械
 
-两个标准帧格式相同（`##` + 命令 + 应答标志 + VIN + 加密方式 + 长度 + 数据 + BCC），各开一个端口。
+GB/T 32960 和 HJ 1239 帧格式相同（`##` + 命令 + 应答标志 + VIN + 加密方式 + 长度 + 数据 + BCC），各开一个端口；HJ 1322 见本节最后。
 
 ```mermaid
 sequenceDiagram
@@ -553,6 +553,27 @@ Gb32960Server hj = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1239)
 
 登入后才有会话（按 VIN）；登入、登出、心跳、校时在监听器返回的 future 成功后应答，失败不回、等终端重发。
 编码：`GbFrameEncoder`，数据单元 `Gb32960.Login` / `Logout` / `heartbeat()` / `TimeSync`、`Hj1239.Login`。
+
+**HJ 1322 非道路移动机械**（HJ 1322—2023 附录 C）也用 `Gb32960Server`，切包、BCC 和上面一样，帧头是 GB 17691 的排布：
+
+```
+起始符 ## | 命令单元 1 | 机械环保代码 MEIN 17 | 终端软件版本号 1 | 数据加密方式 1 | 数据单元长度 WORD | 数据单元 | BCC
+```
+
+没有应答标志，平台对终端不应答（标准规定终端除激活结果外不接收指令）。命令：0x01 机械登入、0x02 实时信息、0x03 补传信息、0x04 机械登出、
+0x05 拆除报警、0x06 终端校时、0x07 激活信息、0x08 激活结果应答（下行，国家平台发）。实时信息是「发送时间 + 流水号 + 定位信息 9 字节 +
+[信息类型 + 采集时间 + 信息体] × m + 签名」，信息类型 0x01 排放控制诊断、0x02 DPF/SCR 数据流（带 EGR 阀开度）、0x03 TWC 数据流、0x04 统计值。
+
+```java
+Gb32960Server mach = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1322).port(1322).listener((session, frame) -> {
+    if (frame.command == Hj1322.REALTIME) {
+        Hj1322.Realtime r = Hj1322.Realtime.decode(frame.data);   // r.position、r.stream.noxDown、r.stats.avgPower ……
+    }
+    return CompletableFuture.completedFuture(null);
+}).build();
+```
+
+会话按 MEIN 区分，`frame.version` 是终端软件版本号。无效值（0xFF / 0xFFFF）解出来是 `null`。自己解析帧用 `new GbFrameDecoder(GbFrame.Header.GB17691)`，构造用 `GbFrame.gb17691(...)`。
 
 ### 7. GB/T 28181 视频监控联网（信令）
 

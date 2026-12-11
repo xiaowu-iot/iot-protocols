@@ -5,6 +5,7 @@ import io.github.xiaowuiot.protocol.gb32960.GbFrame;
 import io.github.xiaowuiot.protocol.gb32960.GbFrameDecoder;
 import io.github.xiaowuiot.protocol.gb32960.GbFrameEncoder;
 import io.github.xiaowuiot.protocol.gb32960.Hj1239;
+import io.github.xiaowuiot.protocol.gb32960.Hj1322;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -126,6 +127,40 @@ class Gb32960ServerTest {
     }
 
     @Test
+    void hj1322UsesGb17691HeaderAndNeverReplies() {
+        Gb32960Server server = Gb32960Server.builder().port(0).clock(CLOCK).dialect(Gb32960Server.Dialect.HJ1322)
+                .loginFilter((mein, f) -> mein.startsWith("MEIN"))
+                .listener((session, frame) -> {
+                    received.add(frame);
+                    return CompletableFuture.completedFuture(null);
+                }).build();
+        EmbeddedChannel ch = channel(server);
+        String mein = "MEIN0000000000001";
+
+        // 被拒的登入也不应答，不建会话
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.LOGIN, "XXXX0000000000001", 1, GbFrame.PLAIN,
+                Hj1322.Login.encode(T, 1, "89860000000000000001"))));
+        assertNull(server.getSessions().get("XXXX0000000000001"));
+        // 没登入发实时数据：丢弃
+        Hj1322.Realtime rt = new Hj1322.Realtime();
+        rt.time = T;
+        rt.position = Hj1322.Position.of(113.9, 22.5);
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.REALTIME, mein, 1, GbFrame.PLAIN, rt.encode())));
+        assertTrue(received.isEmpty());
+
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.LOGIN, mein, 3, GbFrame.PLAIN, Hj1322.Login.encode(T, 9, "89860000000000000009"))));
+        assertNotNull(server.getSessions().get(mein));
+        assertEquals("hj1322", server.getSessions().get(mein).getProtocol());
+        assertEquals(3, received.get(0).version);
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.REALTIME, mein, 3, GbFrame.PLAIN, rt.encode())));
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.TIME_SYNC, mein, 3, GbFrame.PLAIN, new byte[0])), "校时也不应答");
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.LOGOUT, mein, 3, GbFrame.PLAIN, Gb32960.Logout.encode(T, 9))));
+        assertNull(server.getSessions().get(mein), "登出后结束会话");
+        assertEquals(4, received.size());
+        ch.finishAndReleaseAll();
+    }
+
+    @Test
     void encoderAndDataUnits() {
         EmbeddedChannel enc = new EmbeddedChannel(new GbFrameEncoder());
         enc.writeOutbound(new GbFrame(Gb32960.LOGOUT, GbFrame.CMD, VIN, GbFrame.PLAIN, Gb32960.Logout.encode(T, 42)));
@@ -163,6 +198,16 @@ class Gb32960ServerTest {
         } finally {
             server.stop();
         }
+    }
+
+    /**
+     * 终端发一帧，返回平台写出的原始字节（没有返回 null）
+     */
+    private static ByteBuf sendRaw(EmbeddedChannel ch, GbFrame frame) {
+        ByteBuf in = Unpooled.buffer();
+        frame.encode(in);
+        ch.writeInbound(in);
+        return ch.readOutbound();
     }
 
     /**

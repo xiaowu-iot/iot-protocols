@@ -5,15 +5,28 @@ import io.github.xiaowuiot.protocol.codec.frame.DiscardReason;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
  * 按 "##" + 长度切包，校验 BCC。校验不对的整包丢弃，从下一个 "##" 继续找。
+ * 两种帧头（{@link GbFrame.Header}）切包方式一样，只是头里的字段排布不同。
  */
 public class GbFrameDecoder extends AbstractFrameDecoder {
 
     private static final byte[] START = {'#', '#'};
+
+    private final GbFrame.Header header;
+
+    /**
+     * GB/T 32960 帧头
+     */
+    public GbFrameDecoder() {
+        this(GbFrame.Header.GB32960);
+    }
+
+    public GbFrameDecoder(GbFrame.Header header) {
+        this.header = header;
+    }
 
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
@@ -38,16 +51,7 @@ public class GbFrameDecoder extends AbstractFrameDecoder {
                 discard(ctx, in, 2, DiscardReason.BAD_CHECKSUM);
                 continue;
             }
-            in.skipBytes(2);
-            int cmd = in.readUnsignedByte();
-            int resp = in.readUnsignedByte();
-            String vin = in.readCharSequence(17, StandardCharsets.US_ASCII).toString().trim();
-            int enc = in.readUnsignedByte();
-            in.skipBytes(2);
-            byte[] data = new byte[len];
-            in.readBytes(data);
-            in.skipBytes(1);
-            out.add(new GbFrame(cmd, resp, vin, enc, data));
+            out.add(GbFrame.read(header, in));
         }
     }
 }

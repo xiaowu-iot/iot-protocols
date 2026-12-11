@@ -18,7 +18,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.function.BiPredicate;
 
 /**
- * GB/T 32960 / HJ 1239 平台端处理：登入建会话、需要应答的命令回应答，所有帧交给 {@link Gb32960Listener}。
+ * GB/T 32960 / HJ 1239 / HJ 1322 平台端处理：登入建会话、需要应答的命令回应答（HJ 1322 不应答），所有帧交给 {@link Gb32960Listener}。
  * <p>
  * 本身无状态（状态在 {@link Session} 里），所有连接共用一个实例。
  */
@@ -74,7 +74,9 @@ public class Gb32960ServerHandler extends SimpleChannelInboundHandler<GbFrame> {
         if (!loginFilter.test(frame.vin, frame)) {
             log.warn("{} 车辆 {} 登入被拒绝", ctx.channel(), frame.vin);
             sessions.authResult(dialect.protocol, ctx.channel(), frame.vin, "登入", false, "车辆不允许接入");
-            ctx.writeAndFlush(frame.reply(GbFrame.ERROR));
+            if (dialect.replies()) {
+                ctx.writeAndFlush(frame.reply(GbFrame.ERROR));
+            }
             return;
         }
         sessions.authResult(dialect.protocol, ctx.channel(), frame.vin, "登入", true, null);
@@ -100,16 +102,19 @@ public class Gb32960ServerHandler extends SimpleChannelInboundHandler<GbFrame> {
                 FAILURE_LOG.warn("处理失败，不回应答，等终端重发", ctx.channel() + " " + frame, e);
                 return;
             }
-            if (!needsReply(frame)) {
+            boolean reply = needsReply(frame);
+            if (reply) {
+                if (frame.command == dialect.timeSync) {
+                    // 校时应答带平台当前时间（北京时间）
+                    ctx.writeAndFlush(new GbFrame(frame.command, GbFrame.OK, frame.vin, GbFrame.PLAIN,
+                            Gb32960.TimeSync.reply(LocalDateTime.now(beijingClock).withNano(0))));
+                } else {
+                    ctx.writeAndFlush(frame.reply(GbFrame.OK));
+                }
+            } else if (dialect.replies()) {
                 return;
             }
-            if (frame.command == dialect.timeSync) {
-                // 校时应答带平台当前时间（北京时间）
-                ctx.writeAndFlush(new GbFrame(frame.command, GbFrame.OK, frame.vin, GbFrame.PLAIN,
-                        Gb32960.TimeSync.reply(LocalDateTime.now(beijingClock).withNano(0))));
-            } else {
-                ctx.writeAndFlush(frame.reply(GbFrame.OK));
-            }
+            // 不应答的标准（HJ 1322）登出也要结束会话
             if (frame.command == dialect.logout && session != null) {
                 // 登出之后要重新登入才能再发数据
                 sessions.unregister(ctx.channel());
@@ -118,10 +123,10 @@ public class Gb32960ServerHandler extends SimpleChannelInboundHandler<GbFrame> {
     }
 
     /**
-     * 只有终端发的命令（应答标志 0xFE）里的登入、登出、心跳、校时要应答；实时、补发信息不应答
+     * 只有终端发的命令（应答标志 0xFE）里的登入、登出、心跳、校时要应答；实时、补发信息不应答。GB 17691 帧头（HJ 1322）都不应答
      */
     private boolean needsReply(GbFrame frame) {
-        if (!frame.isRequest()) {
+        if (!dialect.replies() || !frame.isRequest()) {
             return false;
         }
         int c = frame.command;

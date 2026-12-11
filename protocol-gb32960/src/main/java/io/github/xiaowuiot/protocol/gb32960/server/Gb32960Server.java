@@ -7,6 +7,7 @@ import io.github.xiaowuiot.protocol.gb32960.GbFrame;
 import io.github.xiaowuiot.protocol.gb32960.GbFrameDecoder;
 import io.github.xiaowuiot.protocol.gb32960.GbFrameEncoder;
 import io.github.xiaowuiot.protocol.gb32960.Hj1239;
+import io.github.xiaowuiot.protocol.gb32960.Hj1322;
 import io.netty.channel.ChannelPipeline;
 
 import java.time.Clock;
@@ -15,35 +16,41 @@ import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 
 /**
- * GB/T 32960 / HJ 1239 接入服务，用法和 808 的 Jt808Server 一样：
+ * GB/T 32960 / HJ 1239 / HJ 1322 接入服务，用法和 808 的 Jt808Server 一样：
  * <pre>
  * Gb32960Server server = Gb32960Server.builder().port(32960).listener((session, frame) -&gt; ...).build();
  * Gb32960Server hj = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1239).port(1239).listener(...).build();
+ * Gb32960Server mach = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ1322).port(1322).listener(...).build();
  * </pre>
- * 流水线：读空闲检测 → "##" + 长度切包、BCC 校验 → 业务处理。登入（0x01）建会话，会话按 VIN 区分；
+ * 流水线：读空闲检测 → "##" + 长度切包、BCC 校验 → 业务处理。登入（0x01）建会话，会话按 VIN（HJ 1322 是 MEIN）区分；
  * 登入、登出、心跳、校时在监听器处理成功后回应答（校时带平台当前北京时间），实时、补发信息不应答。
+ * HJ 1322 的帧头没有应答标志，所有命令都不应答，登出在监听器处理成功后结束会话。
  * 下发命令用 {@code session.write(new GbFrame(...))}，流水线上有 {@link GbFrameEncoder}。
  */
 public class Gb32960Server {
 
     /**
-     * 两个标准帧格式相同，命令字不同
+     * 三个标准切包方式相同，帧头排布和命令字不同
      */
     public enum Dialect {
-        GB32960("gb32960", "GB/T 32960 接入服务", Gb32960.LOGIN, Gb32960.LOGOUT, Gb32960.HEARTBEAT, Gb32960.TIME_SYNC),
+        GB32960("gb32960", "GB/T 32960 接入服务", GbFrame.Header.GB32960, Gb32960.LOGIN, Gb32960.LOGOUT, Gb32960.HEARTBEAT, Gb32960.TIME_SYNC),
         /** HJ 1239 没有单独的心跳命令（以标准原文为准） */
-        HJ1239("hj1239", "HJ 1239 接入服务", Hj1239.LOGIN, Hj1239.LOGOUT, -1, Hj1239.TIME_SYNC);
+        HJ1239("hj1239", "HJ 1239 接入服务", GbFrame.Header.GB32960, Hj1239.LOGIN, Hj1239.LOGOUT, -1, Hj1239.TIME_SYNC),
+        /** HJ 1322 非道路移动机械：GB 17691 帧头（没有应答标志），平台不回任何应答，会话按机械环保代码 MEIN 区分 */
+        HJ1322("hj1322", "HJ 1322 接入服务", GbFrame.Header.GB17691, Hj1322.LOGIN, Hj1322.LOGOUT, -1, Hj1322.TIME_SYNC);
 
         final String protocol;
         final String serverName;
+        final GbFrame.Header header;
         final int login;
         final int logout;
         final int heartbeat;
         final int timeSync;
 
-        Dialect(String protocol, String serverName, int login, int logout, int heartbeat, int timeSync) {
+        Dialect(String protocol, String serverName, GbFrame.Header header, int login, int logout, int heartbeat, int timeSync) {
             this.protocol = protocol;
             this.serverName = serverName;
+            this.header = header;
             this.login = login;
             this.logout = logout;
             this.heartbeat = heartbeat;
@@ -53,6 +60,16 @@ public class Gb32960Server {
         /** 会话里的协议名 */
         public String protocol() {
             return protocol;
+        }
+
+        /** 帧头排布 */
+        public GbFrame.Header header() {
+            return header;
+        }
+
+        /** 平台是否回应答（GB 17691 帧头没有应答标志，不回） */
+        public boolean replies() {
+            return header == GbFrame.Header.GB32960;
         }
     }
 
@@ -76,7 +93,7 @@ public class Gb32960Server {
         Consumer<ChannelPipeline> customizer = b.pipelineCustomizer;
         this.server = new TcpServer(dialect.serverName, dialect.protocol, b.port, b.idleSeconds, b.workerThreads,
                 pipeline -> {
-                    pipeline.addLast("gbFrameDecoder", new GbFrameDecoder())
+                    pipeline.addLast("gbFrameDecoder", new GbFrameDecoder(dialect.header))
                             .addLast("gbFrameEncoder", ENCODER)
                             .addLast("handler", handler);
                     if (customizer != null) {
@@ -140,7 +157,7 @@ public class Gb32960Server {
         private Consumer<ChannelPipeline> pipelineCustomizer;
 
         /**
-         * GB/T 32960（默认）或 HJ 1239
+         * GB/T 32960（默认）、HJ 1239 或 HJ 1322
          */
         public Builder dialect(Dialect dialect) {
             this.dialect = dialect;

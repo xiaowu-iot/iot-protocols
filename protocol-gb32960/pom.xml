@@ -12,7 +12,7 @@
 
     <artifactId>protocol-gb32960</artifactId>
     <name>protocol-gb32960</name>
-    <description>GB/T 32960 电动汽车远程服务与管理、HJ 1239 重型车排放远程监控</description>
+    <description>GB/T 32960 电动汽车远程服务与管理、HJ 1239 重型车排放远程监控、HJ 1322 非道路移动机械排放远程监控</description>
 
     <dependencies>
         <dependency>
