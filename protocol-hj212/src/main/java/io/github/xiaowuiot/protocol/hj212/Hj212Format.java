@@ -536,6 +536,50 @@ public final class Hj212Format {
                 || cp >= 0 && data.substring(cp).getBytes(StandardCharsets.UTF_8).length > STANDARD_MAX_CP_LENGTH;
     }
 
+    /**
+     * 能不能原样拼进数据段：不含分隔符 {@code ; , = &}（{@code &} 连写就是 CP 的结束符）和控制字符（含回车换行）。
+     * 平台下发命令的字段名、值都要满足，否则接收方按分隔符会切出多余的字段，按 {@code \r\n} 切帧的现场机
+     * 甚至会把后半截当成另一条命令。null 和空串算合格（由调用方决定要不要）
+     */
+    public static boolean isSafeField(String s) {
+        if (s == null) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == ';' || c == ',' || c == '=' || c == '&' || c < 0x20 || c == 0x7F) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 检查平台下发命令的一个参数：字段名不能为空，字段名和值都要 {@link #isSafeField 能原样拼进数据段}
+     *
+     * @throws IllegalArgumentException 不合格时，消息里只有字段名，不带值（值可能是密码、密钥）
+     */
+    public static void checkField(String key, String value) {
+        if (key == null || key.isEmpty() || !isSafeField(key)) {
+            throw new IllegalArgumentException("字段名不合法（不能为空，不能含 ; , = & 和控制字符）：" + printable(key));
+        }
+        if (!isSafeField(value)) {
+            throw new IllegalArgumentException("字段 " + key + " 的值含有 ; , = & 或控制字符，不能拼进报文");
+        }
+    }
+
+    private static String printable(String s) {
+        if (s == null) {
+            return "null";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length() && i < 32; i++) {
+            char c = s.charAt(i);
+            sb.append(c < 0x20 || c == 0x7F ? '?' : c);
+        }
+        return sb.toString();
+    }
+
     private static void append(StringBuilder sb, String key, String value) {
         if (value != null) {
             sb.append(key).append('=').append(value).append(';');

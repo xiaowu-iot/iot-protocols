@@ -1,5 +1,6 @@
 package io.github.xiaowuiot.protocol.hj212.server;
 
+import io.github.xiaowuiot.protocol.hj212.Hj212Format;
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
 import io.netty.channel.Channel;
 
@@ -66,13 +67,28 @@ public final class Hj212Request {
         return this;
     }
 
+    /**
+     * 加一个 CP 参数。字段名、值都不能含分隔符 {@code ; , = &} 和控制字符（见 {@link Hj212Format#checkField}）：
+     * 组包不转义，带着这些字符原样拼进去就成了另一条报文
+     *
+     * @throws IllegalArgumentException 字段名或值不合格
+     */
     public Hj212Request param(String key, String value) {
+        Hj212Format.checkField(key, value);
         params.put(key, value);
         return this;
     }
 
+    /**
+     * 加一批 CP 参数，规则同 {@link #param}；有一个不合格就一个也不加
+     *
+     * @throws IllegalArgumentException 字段名或值不合格
+     */
     public Hj212Request params(Map<String, String> params) {
         if (params != null) {
+            for (Map.Entry<String, String> e : params.entrySet()) {
+                Hj212Format.checkField(e.getKey(), e.getValue());
+            }
             this.params.putAll(params);
         }
         return this;

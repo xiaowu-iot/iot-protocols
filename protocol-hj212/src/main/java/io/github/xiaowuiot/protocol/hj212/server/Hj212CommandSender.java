@@ -236,9 +236,16 @@ public class Hj212CommandSender {
      *
      * @param params         CP 里的参数，比如 SystemTime、BeginTime、PolId
      * @param timeoutSeconds 收到 9011 之后，多久没收到回包就判失败（每收到一包重新计时）
+     * @return 参数里带分隔符、控制字符时不发，future 以 IllegalArgumentException 失败
      */
     public CompletableFuture<Result> send(String mn, String cn, Map<String, String> params, int timeoutSeconds) {
-        return send(Hj212Request.of(mn, cn).params(params).execTimeoutSeconds(timeoutSeconds));
+        Hj212Request req;
+        try {
+            req = Hj212Request.of(mn, cn).params(params);
+        } catch (IllegalArgumentException e) {
+            return failed(e);
+        }
+        return send(req.execTimeoutSeconds(timeoutSeconds));
     }
 
     /**

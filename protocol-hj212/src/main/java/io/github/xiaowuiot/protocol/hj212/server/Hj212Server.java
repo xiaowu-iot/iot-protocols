@@ -6,6 +6,7 @@ import io.github.xiaowuiot.protocol.codec.session.SessionManager;
 import io.github.xiaowuiot.protocol.codec.util.RateLimitedLog;
 import io.github.xiaowuiot.protocol.hj212.Hj212Anomaly;
 import io.github.xiaowuiot.protocol.hj212.Hj212Commands;
+import io.github.xiaowuiot.protocol.hj212.Hj212Format;
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
 import io.github.xiaowuiot.protocol.hj212.Hj212Split;
 import io.github.xiaowuiot.protocol.hj212.codec.Hj212Codecs;
@@ -422,6 +423,11 @@ public class Hj212Server {
             String now = commandSender.now().format(SYSTEM_TIME);
             // 1013 带污染物编码表示请求校对应的仪表，1012 要带同一个 PolId 才是设那台仪表的时间（2025 C.5、C.6，2017 C.3、C.4）
             String polId = p.getParam("PolId");
+            if (!Hj212Format.isSafeField(polId)) {
+                // 现场机发来的 PolId 带着 = 之类的字符，照抄回去就成了畸形报文：不校时
+                UNACTIVATED_LOG.warn("校时请求里的 PolId 不合法，不下发 1012", p.getMn(), null);
+                return;
+            }
             log.info("{} 现场机请求校时{}，下发平台时间 {}", p.getMn(), polId == null ? "" : "（" + polId + "）", now);
             Hj212Request req = Hj212Request.of(p.getMn(), Hj212Commands.SET_TIME).execTimeoutSeconds(10);
             if (polId != null) {
