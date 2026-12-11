@@ -23,6 +23,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * 212 的 Netty 编解码器。
@@ -357,12 +358,12 @@ public final class Hj212Codecs {
             if (previouslySuppressed > 0) {
                 log.warn("{} 上一分钟另有 {} 帧被丢弃，没有逐条记录（计数见 hj212.drop）", ctx.channel(), previouslySuppressed);
             }
-            // 212 是文本协议，日志里直接打印文本比十六进制好读
-            String text = frame.toString(StandardCharsets.UTF_8).trim();
+            // 212 是文本协议，日志里直接打印文本比十六进制好读；访问密码、密钥先打码，日志常被转存到别处
+            String text = maskSecrets(frame.toString(StandardCharsets.UTF_8).trim());
             log.warn("{} 丢弃一帧：{}，内容：{}", ctx.channel(), reason,
                     text.length() > 512 ? text.substring(0, 512) + "..." : text);
             if (log.isDebugEnabled()) {
-                log.debug("十六进制：{}", HexUtils.toHex(frame));
+                log.debug("十六进制：{}", HexUtils.toHex(text.getBytes(StandardCharsets.UTF_8)));
             }
         }
     }
@@ -434,5 +435,15 @@ public final class Hj212Codecs {
             suppressed++;
             return -1;
         }
+    }
+
+    private static final Pattern SECRET_FIELDS = Pattern.compile("(^|[;&,])(PW|NewPW|NewSK)=[^;&,\r\n]*");
+
+    /**
+     * 把报文文本里的访问密码（PW）、新密码（NewPW）、新密钥（NewSK）换成 {@code ******}，用于写日志。
+     * 其余内容原样保留，方便排查。
+     */
+    static String maskSecrets(String text) {
+        return text == null ? null : SECRET_FIELDS.matcher(text).replaceAll("$1$2=******");
     }
 }
