@@ -1,5 +1,7 @@
 # iot-protocols
 
+[![QQ](https://img.shields.io/badge/QQ-177183719-12B7F5?logo=tencentqq&logoColor=white)](#联系作者)
+
 物联网和车联网协议库：纯 Java + Netty，**不依赖 Spring，兼容 JDK 8**，可以直接嵌入现有系统。
 
 | 模块 | 协议 | 说明 |
@@ -761,7 +763,7 @@ HJ212 环境在线监测平台，开源基础版在 <https://github.com/xiaowu-i
 
 付款时请核对收款方为「小物学长」，收款码以本仓库（GitHub xiaowu-iot/iot-protocols、Gitee 官方仓库）为准，其他地方的复制品与本项目无关。
 
-名单按付款记录显示的昵称列出（已打码）；想换成别的昵称或附上 GitHub 主页，可以提个 Issue 或在公众号私信告诉我。
+名单按付款记录显示的昵称列出（已打码）；想换成别的昵称或附上 GitHub 主页，可以提个 Issue、加 QQ 177183719，或在公众号私信告诉我。
 
 ### 致谢
 
@@ -774,3 +776,11 @@ HJ212 环境在线监测平台，开源基础版在 <https://github.com/xiaowu-i
 ## 许可证
 
 [Apache License 2.0](LICENSE)
+
+## 联系作者
+
+作者：小物学长
+
+- **QQ**：177183719
+- **邮箱**：177183719@qq.com
+- 使用问题、功能建议欢迎提 [Issue](https://github.com/xiaowu-iot/iot-protocols/issues)；协议对接的系统讲解见[学习站](https://learn.xiaowuiot.com)
