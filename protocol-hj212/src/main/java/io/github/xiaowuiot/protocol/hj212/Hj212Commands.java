@@ -1,51 +1,55 @@
 package io.github.xiaowuiot.protocol.hj212;
 
 /**
- * HJ212-2017 的命令编码（CN）和交互结果。
+ * 命令编码（CN）、命令表和交互结果，按 HJ 212—2017 表 9、HJ 212—2025 表 12 两版分列。
  * <pre>
- * 类别       CN            含义
- * 初始化     1000          设置超时时间及重发次数
- * 参数       1011 / 1012   提取 / 设置现场机时间
- *           1013          现场机时间校准请求（现场机 → 上位机）
- *           1061 / 1062   提取 / 设置实时数据间隔
- *           1063 / 1064   提取 / 设置分钟数据间隔
- *           1072          设置现场机访问密码
- * 数据       2011 / 2012   实时数据 / 停止察看实时数据
- *           2021 / 2022   设备运行状态 / 停止察看
- *           2031          日历史数据
- *           2041          设备运行时间日历史数据
- *           2051 / 2061   分钟数据 / 小时数据
- *           2081          数采仪开机时间
- * 控制       3011          零点校准、量程校准
- *           3012          即时采样
- *           3013          启动清洗 / 反吹
- *           3014          比对采样
- *           3015          超标留样
- *           3016 / 3017   设置 / 提取采样时间周期
- *           3018          提取出样时间
- *           3019          提取设备唯一标识
- *           3020 / 3021   提取 / 设置现场机信息
- * 交互       9011          请求应答
- *           9012          执行结果
- *           9013          通知应答
- *           9014          数据应答
+ * 类别   CN     2017 版                       2025 版
+ * 初始化 1000   设置超时时间及重发次数          同
+ *        1001   （预留）                       上传数采仪硬件序号（现场机发，没激活时 MN 为空）
+ *        1002   （预留）                       设置数采仪 MN 编码（上位机按硬件指纹赋码）
+ * 参数   1011   提取 / 上传现场机时间            同
+ *        1012   设置现场机时间                  同
+ *        1013   现场机时间校准请求（通知）        同
+ *        1014   —                             现场机获取新密钥 / 上位机下发新密钥（两个方向都加密）
+ *        1061   提取 / 上传实时数据间隔          同
+ *        1062   设置实时数据间隔                同
+ *        1063   提取 / 上传分钟数据间隔          同
+ *        1064   设置分钟数据间隔                同
+ *        1072   设置现场机访问密码              同
+ * 数据   2011   取 / 上传污染物实时数据          同（还用于取、传用电监测数据，ST=44）
+ *        2012   停止察看污染物实时数据（通知）    停止上传污染物实时数据（通知）
+ *        2013   —                             取 / 上传原始监测数据
+ *        2021   取 / 上传设备运行状态数据        同
+ *        2022   停止察看设备运行状态（通知）      停止上传设备运行状态（通知）
+ *        2031   取 / 上传污染物日历史数据        同
+ *        2041   取 / 上传设备运行时间日历史数据   同
+ *        2051   取 / 上传污染物分钟数据          同
+ *        2052   —                             取 / 上传噪声单次测量数据
+ *        2061   取 / 上传污染物小时数据          同
+ *        2062   —                             取 / 上传自动标样核查（校准）数据
+ *        2081   上传数采仪开机时间              同
+ *        2111   —                             上传炉膛温度 5 min 均值
+ * 控制   3011   零点校准量程校准                零点 / 量程校准与调整
+ *        3012   即时采样                       同
+ *        3013   启动清洗 / 反吹                 同
+ *        3014   比对采样                       —
+ *        3015   超标留样（上位机发）/ 上传超标留样信息   上传留样信息（只有现场机发）
+ *        3016   设置采样时间周期                —
+ *        3017   提取 / 上传采样时间周期          —
+ *        3018   提取 / 上传出样时间              提取 / 上传出样时长
+ *        3019   提取 / 上传设备唯一标识          同
+ *        3020   提取 / 上传现场机信息            同
+ *        3021   设置现场机参数                  同
+ *        3022   —                             下发即时留样任务
+ *        3024   —                             启动标样核查
+ * 交互   9011   请求应答                       同
+ *        9012   执行结果                       同
+ *        9013   通知应答                       同
+ *        9014   数据应答                       同
+ *        9015   —                             心跳包（现场机发，上位机回 9013）
  * </pre>
- * 具体每条命令 CP 里带哪些字段，以标准原文为准。
- * <p>
- * <b>HJ212-2025</b>（2026-01-01 实施）新增了这些命令：
- * <pre>
- *           1001          上传数采仪硬件序号（现场机 → 上位机，没激活时 MN 为空，上位机回 9013 后下发 1002）
- *           1002          设置数采仪 MN 编码（上位机按硬件指纹给数采仪赋 MN）
- *           1014          现场机获取新密钥 / 上位机下发新密钥，都要加密
- *           2013          原始监测数据
- *           2052          噪声单次测量数据
- *           2062          自动标样核查（校准）数据
- *           2111          上传炉膛温度 5 分钟均值（垃圾焚烧）
- *           3015          改成"上传留样信息"（现场机 → 上位机），2017 版是上位机下发"超标留样"
- *           3022          下发即时留样任务
- *           3024          启动标样核查
- *           9015          心跳包（现场机发，上位机回 9013）
- * </pre>
+ * 方向、命令类型和回包方式见 {@link #spec(String, int)}，平台该回什么应答见 {@link #ackFor(Hj212Packet)}。
+ * 每条命令 CP 里带哪些字段，以标准原文为准。
  */
 public final class Hj212Commands {
 
@@ -86,6 +90,9 @@ public final class Hj212Commands {
     public static final String OVER_LIMIT_SAMPLE = "3015";
     public static final String SET_SAMPLE_PERIOD = "3016";
     public static final String GET_SAMPLE_PERIOD = "3017";
+    /**
+     * 2017 版叫提取出样时间，2025 版叫提取出样时长（C.44 Stime）
+     */
     public static final String GET_SAMPLE_OUT_TIME = "3018";
     public static final String GET_SN = "3019";
     public static final String GET_INFO = "3020";
@@ -182,23 +189,29 @@ public final class Hj212Commands {
      * </ul>
      * 注意 B 在两版里含义不同：2017 版是"通讯异常"，2025 版是"闷炉"，按版本取名称用 {@link #flagName(String, int)}。
      * <p>
-     * 停运、维护、故障、校准、通讯异常、启停炉时的数据不是正常工况下的排放，<b>不能参与均值计算和超标判断</b>；
-     * 超限（T）是仪器正常、但数值超出了量程或限值，数据本身有效；故障 / 事故（Sr）时仍在排放，照常判断。
+     * 这个方法按 2017 版的约定判断：N、S、T、Sr、未标记算有效。2025 版 T 是超量程（无效时段，废气按量程上限修正后有效）、
+     * S 已删除、F 停运不参与统计、未标记要按附录 G 判定，这些区别见 {@link Hj212Flags#validity}。
+     *
+     * @deprecated 不分版本和介质，用 {@link Hj212Flags#validity(String, int, Hj212Flags.Medium)}
      */
+    @Deprecated
     public static boolean isValidFlag(String flag) {
-        return flag == null || "N".equals(flag) || "T".equals(flag) || "S".equals(flag) || "Sr".equals(flag);
+        return Hj212Flags.validity(flag, Hj212Packet.VERSION_2017, Hj212Flags.Medium.OTHER) == Hj212Flags.Validity.VALID;
     }
 
     /**
-     * 按协议版本取标记的中文名：B 在 2025 版是闷炉
+     * 按协议版本取标记的名称，用原文的叫法（2017 表 8、2025 表 10 / 11），同 {@link Hj212Flags#name}
      */
     public static String flagName(String flag, int version) {
-        if (version >= Hj212Packet.VERSION_2025 && "B".equals(flag)) {
-            return "闷炉";
-        }
-        return flagName(flag);
+        return Hj212Flags.name(flag, version, Hj212Flags.Medium.OTHER);
     }
 
+    /**
+     * 不分版本的简称（B 一律叫通讯异常，T 叫超限）
+     *
+     * @deprecated B、T、F 在两版里叫法不同，用 {@link Hj212Flags#name(String, int, Hj212Flags.Medium)}
+     */
+    @Deprecated
     public static String flagName(String flag) {
         if (flag == null) {
             return "未标记";
@@ -239,8 +252,232 @@ public final class Hj212Commands {
 
     /**
      * 是不是数据上传类命令（2xxx）
+     *
+     * @deprecated 只看 CN 的第一位，3015、3019、3020 这类同样是上传的命令判断不出来，用 {@link #spec(String, int)}
      */
+    @Deprecated
     public static boolean isData(String cn) {
         return cn != null && cn.startsWith("2");
+    }
+
+    // ===== 命令表（2025 表 12、2017 表 9） =====
+
+    /**
+     * 命令类型：标准把命令分成请求、上传、通知、交互四类
+     */
+    public enum Kind {
+        REQUEST, UPLOAD, NOTIFY, INTERACTION
+    }
+
+    /**
+     * 谁发这条命令
+     */
+    public enum Direction {
+        /** 只有上位机发给现场机 */
+        DOWN,
+        /** 只有现场机发给上位机 */
+        UP,
+        /** 两个方向都有：比如 2011 上位机是取数据（请求），现场机是上传 */
+        BOTH
+    }
+
+    /**
+     * 上位机发出请求后，现场机怎么把数据送回来（看附录 C 的示例）
+     */
+    public enum ReplyStyle {
+        /** 只回 9011、9012，没有数据 */
+        NONE,
+        /** 数据用请求的 QN：1011、1061、1063、3017、3018、3019 */
+        SAME_QN,
+        /** 数据用新 QN，和请求的时间段无关 */
+        NEW_QN,
+        /** 数据用新 QN，请求带 BeginTime / EndTime 时数据的 DataTime 落在时间段内：历史数据、3020 日志 */
+        NEW_QN_IN_RANGE
+    }
+
+    /**
+     * 一个命令在某个版本里的定义
+     */
+    public static final class Spec {
+        public final String cn;
+        /** 0 = 2005（按 2017 处理）、1 = 2017、2 = 2025 */
+        public final int version;
+        public final Direction direction;
+        /** 上位机发出时的类型，现场机才发的命令为 null */
+        public final Kind downKind;
+        /** 现场机发出时的类型，上位机才发的命令为 null */
+        public final Kind upKind;
+        /** 上位机请求后数据怎么回，只对请求命令有意义 */
+        public final ReplyStyle replyStyle;
+
+        Spec(String cn, int version, Kind downKind, Kind upKind, ReplyStyle replyStyle) {
+            this.cn = cn;
+            this.version = version;
+            this.downKind = downKind;
+            this.upKind = upKind;
+            this.replyStyle = replyStyle;
+            this.direction = downKind != null && upKind != null ? Direction.BOTH : downKind != null ? Direction.DOWN : Direction.UP;
+        }
+
+        /**
+         * 命令类型：两个方向都有时取上位机发出时的类型
+         */
+        public Kind kind() {
+            return downKind != null ? downKind : upKind;
+        }
+
+        /**
+         * 现场机会主动上传（2xxx、3015、3019、3020 这类）
+         */
+        public boolean isUpload() {
+            return upKind == Kind.UPLOAD;
+        }
+
+        @Override
+        public String toString() {
+            return "Spec{CN=" + cn + ", " + direction + ", 下行=" + downKind + ", 上行=" + upKind + ", 回包=" + replyStyle + '}';
+        }
+    }
+
+    private static final java.util.Map<String, Spec> SPECS_2017 = new java.util.HashMap<>();
+    private static final java.util.Map<String, Spec> SPECS_2025 = new java.util.HashMap<>();
+
+    static {
+        Kind q = Kind.REQUEST;
+        Kind u = Kind.UPLOAD;
+        Kind n = Kind.NOTIFY;
+        Kind i = Kind.INTERACTION;
+        ReplyStyle none = ReplyStyle.NONE;
+        ReplyStyle same = ReplyStyle.SAME_QN;
+        ReplyStyle range = ReplyStyle.NEW_QN_IN_RANGE;
+        // ---- 2017 表 9（2005 按 2017 处理）----
+        spec2017(SET_TIMEOUT, q, null, none);
+        spec2017(GET_TIME, q, u, same);
+        spec2017(SET_TIME, q, null, none);
+        spec2017(TIME_CALIBRATION_REQ, null, n, none);
+        spec2017(GET_RTD_INTERVAL, q, u, same);
+        spec2017(SET_RTD_INTERVAL, q, null, none);
+        spec2017(GET_MIN_INTERVAL, q, u, same);
+        spec2017(SET_MIN_INTERVAL, q, null, none);
+        spec2017(SET_PASSWORD, q, null, none);
+        spec2017(REALTIME, q, u, range);
+        spec2017(STOP_REALTIME, n, null, none);
+        spec2017(RUN_STATUS, q, u, range);
+        spec2017(STOP_RUN_STATUS, n, null, none);
+        spec2017(DAY, q, u, range);
+        spec2017(RUN_TIME_DAY, q, u, range);
+        spec2017(MINUTE, q, u, range);
+        spec2017(HOUR, q, u, range);
+        spec2017(RESTART_TIME, null, u, none);
+        spec2017(CALIBRATE, q, null, none);
+        spec2017(SAMPLE_NOW, q, null, none);
+        spec2017(CLEAN, q, null, none);
+        spec2017(COMPARE_SAMPLE, q, null, none);
+        // 2017 的 3015 是上位机下发超标留样，现场机回留样信息（C.34，同 QN）；现场机也能主动上传
+        spec2017(OVER_LIMIT_SAMPLE, q, u, same);
+        spec2017(SET_SAMPLE_PERIOD, q, null, none);
+        spec2017(GET_SAMPLE_PERIOD, q, u, same);
+        spec2017(GET_SAMPLE_OUT_TIME, q, u, same);
+        spec2017(GET_SN, q, u, same);
+        spec2017(GET_INFO, q, u, range);
+        spec2017(SET_INFO, q, null, none);
+        spec2017(REQUEST_ACK, null, i, none);
+        spec2017(EXEC_RESULT, null, i, none);
+        spec2017(NOTIFY_ACK, i, i, none);
+        spec2017(DATA_ACK, i, i, none);
+        // ---- 2025 表 12 ----
+        spec2025(SET_TIMEOUT, q, null, none);
+        spec2025(HARDWARE_SN, null, n, none);
+        spec2025(SET_MN, q, null, none);
+        spec2025(GET_TIME, q, u, same);
+        spec2025(SET_TIME, q, null, none);
+        spec2025(TIME_CALIBRATION_REQ, null, n, none);
+        // 表 12 把现场机发的 1014 列为上传命令，附录 C.7 上位机回的是 9013
+        spec2025(SECRET_KEY, q, u, none);
+        spec2025(GET_RTD_INTERVAL, q, u, same);
+        spec2025(SET_RTD_INTERVAL, q, null, none);
+        spec2025(GET_MIN_INTERVAL, q, u, same);
+        spec2025(SET_MIN_INTERVAL, q, null, none);
+        spec2025(SET_PASSWORD, q, null, none);
+        spec2025(REALTIME, q, u, range);
+        spec2025(STOP_REALTIME, n, null, none);
+        spec2025(RAW_DATA, q, u, range);
+        spec2025(RUN_STATUS, q, u, range);
+        spec2025(STOP_RUN_STATUS, n, null, none);
+        spec2025(DAY, q, u, range);
+        spec2025(RUN_TIME_DAY, q, u, range);
+        spec2025(MINUTE, q, u, range);
+        spec2025(NOISE_ONCE, q, u, range);
+        spec2025(HOUR, q, u, range);
+        spec2025(STANDARD_CHECK_DATA, q, u, range);
+        spec2025(RESTART_TIME, null, u, none);
+        spec2025(FURNACE_TEMP, null, u, none);
+        spec2025(CALIBRATE, q, null, none);
+        spec2025(SAMPLE_NOW, q, null, none);
+        spec2025(CLEAN, q, null, none);
+        // 2025 的 3015 只有现场机上传留样信息
+        spec2025(OVER_LIMIT_SAMPLE, null, u, none);
+        spec2025(GET_SAMPLE_OUT_TIME, q, u, same);
+        spec2025(GET_SN, q, u, same);
+        spec2025(GET_INFO, q, u, range);
+        spec2025(SET_INFO, q, null, none);
+        spec2025(SAMPLE_TASK, q, null, none);
+        spec2025(START_STANDARD_CHECK, q, null, none);
+        spec2025(REQUEST_ACK, null, i, none);
+        spec2025(EXEC_RESULT, null, i, none);
+        spec2025(NOTIFY_ACK, i, i, none);
+        spec2025(DATA_ACK, i, i, none);
+        spec2025(HEARTBEAT, null, i, none);
+    }
+
+    private static void spec2017(String cn, Kind down, Kind up, ReplyStyle reply) {
+        SPECS_2017.put(cn, new Spec(cn, Hj212Packet.VERSION_2017, down, up, reply));
+    }
+
+    private static void spec2025(String cn, Kind down, Kind up, ReplyStyle reply) {
+        SPECS_2025.put(cn, new Spec(cn, Hj212Packet.VERSION_2025, down, up, reply));
+    }
+
+    /**
+     * 查命令表。version 是 Flag 里的版本号：2005（0）按 2017 处理，2025 及以后的版本按 2025 处理。
+     *
+     * @return 标准里没有的命令（厂家扩展的 8001 之类）返回 null
+     */
+    public static Spec spec(String cn, int version) {
+        return (version >= Hj212Packet.VERSION_2025 ? SPECS_2025 : SPECS_2017).get(cn);
+    }
+
+    /**
+     * 平台收到现场机这条报文后该回什么应答：{@link #NOTIFY_ACK 9013}、{@link #DATA_ACK 9014}，不用回返回 null。
+     * <ul>
+     *     <li>只看 Flag 的应答位（D 位），和版本无关：D 位为 0 一律不回</li>
+     *     <li>通知类：1001 上传硬件序号、1013 校时请求、1014 获取新密钥（附录 C.7 回的是 9013）、9015 心跳 → 9013</li>
+     *     <li>上传和数据响应：2000~2999、3015、3019、3020，以及 1011、1061、1063、3017、3018 的响应 → 9014</li>
+     *     <li>9011~9014 交互命令、标准外的命令 → 不回</li>
+     * </ul>
+     */
+    public static String ackFor(Hj212Packet p) {
+        String cn = p.getCn();
+        if (!p.needAck() || cn == null) {
+            return null;
+        }
+        switch (cn) {
+            case HARDWARE_SN:
+            case TIME_CALIBRATION_REQ:
+            case SECRET_KEY:
+            case HEARTBEAT:
+                return NOTIFY_ACK;
+            case GET_TIME:
+            case GET_RTD_INTERVAL:
+            case GET_MIN_INTERVAL:
+            case OVER_LIMIT_SAMPLE:
+            case GET_SAMPLE_PERIOD:
+            case GET_SAMPLE_OUT_TIME:
+            case GET_SN:
+            case GET_INFO:
+                return DATA_ACK;
+            default:
+                return cn.length() == 4 && cn.charAt(0) == '2' ? DATA_ACK : null;
+        }
     }
 }

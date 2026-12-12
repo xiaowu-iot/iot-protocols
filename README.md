@@ -14,7 +14,7 @@
 | `protocol-gb19056` | GB/T 19056 | 行驶记录仪采集命令、数据块解析（经 808 的 0x8700 / 0x0700 传输） |
 | `protocol-gb32960` | GB/T 32960、HJ 1239、HJ 1322 | 新能源车、重型车排放、非道路移动机械排放：帧编解码、登入登出心跳校时、实时和补发数据解析，接入服务 `Gb32960Server` |
 | `protocol-gb28181` | GB/T 28181-2016 / 2022 | 视频监控联网信令（不含媒体）：SIP 编解码（UDP / TCP）与事务、摘要认证（MD5 / SHA-256）、MANSCDP（心跳、目录分包汇总、设备信息、设备状态、云台 PTZCmd、移动位置订阅与通知）、SDP、平台端 SIP 服务 `Gb28181SipServer`；不用 JAIN-SIP，零额外依赖 |
-| `protocol-hj212` | HJ 212-2005 / 2017 / 2025 | 实时和历史数据、反控命令、CRC；2025 版 Flag 识别、SM4 解密、心跳 |
+| `protocol-hj212` | HJ 212-2005 / 2017 / 2025 | 报文解析（宽进并记录异常）、CRC、分包组包、自动应答、命令下发与回包归属；2025 版 SM4 加密（按方向和设备登记）、联网激活、心跳、数据标记，附录 B 编码字典 |
 | `protocol-slp` | SLP（示例） | 一个虚构的智能储物柜私有协议，演示怎样从零设计私有二进制协议，见 [PROTOCOL.md](protocol-slp/PROTOCOL.md) |
 
 ## 报文解析器
@@ -657,37 +657,71 @@ sequenceDiagram
 
 ### 9. HJ 212 污染物在线监测
 
+支持 2005、2017、2025 三版，行为以标准原文为准：两版附录 C 的全部报文（2025 版 188 条、2017 版 155 条）都做了解析、组包和逐张对话回放测试，附录 A 的 CRC、SM4 示例逐字节核对。
+
+#### 9.1 上报与应答
+
 ```mermaid
 sequenceDiagram
     autonumber
     participant D as 数采仪（现场机）
     participant S as Hj212Server
-    participant C as Hj212CommandSender
-    participant L as 平台
+    participant L as 平台（Listener）
 
     D->>S: TCP 连接（没有登录步骤）
     D->>S: 2011 实时数据（## + 4 位长度 + 数据段 + CRC）
-    Note over S: CRC 不对时按 MN 查密钥，SM4 解开 CP 后重新校验（2025 版加密报文）
-    S->>S: 校验 PW，第一条合法数据时上线，记下 PW、ST、版本、密钥
-    S->>L: onPacket
-    S-->>D: 9014 数据应答（Flag 要求应答时，按设备的版本回）
-    D->>S: 9015 心跳（2025 版）
-    S-->>D: 9013
-    L->>C: 下发命令（比如 2061 提取小时数据）
-    C->>D: 2061（QN 严格递增，Flag 要求应答，2025 版加密 CP）
-    alt overTime 秒没收到 9011
-        C->>D: 原样重发（QN 不变），最多 reCount 次
-    end
-    D-->>C: 9011 请求应答（QnRtn=1 准备执行）
-    D-->>C: 2061 数据（2017 版同一个 QN，2025 版每包新 QN）
-    C-->>D: 9014（2025 版每包都回）
-    D-->>C: 9012 执行结果（ExeRtn=1 成功）
-    C->>L: 结果 + 收到的数据
+    Note over S: 2025 版先解明文包头，按命令、方向和设备的加密登记决定是否 SM4 解密
+    S->>S: 校验 PW，第一条合法数据时上线，记下 PW、ST、版本
+    S->>L: onPacket（包上带宽进时记下的异常）
+    S-->>D: 9014 数据应答（只看 Flag 的应答位，业务处理成功后回）
+    D->>S: 9015 心跳 / 1013 校时请求（2025 版）
+    S-->>D: 9013 通知应答
+    D->>S: 2061 分包 PNO=1、PNO=2（每包新 QN）
+    S-->>D: 每包各回一个 9014
+    S->>L: 每包立即交出（默认），带分组信息
 ```
 
-- 分包：2017 版按 MN / QN / CN 组包，PNUM 有上限，每台设备同时最多 8 组；2025 版逐包交出。每一包都回 9014。
-- 2025 版加密：数据命令（2000~2999）、1014 更新密钥、3020 的 CP 用 SM4 加密，长度和 CRC 按明文算。
-- 校时：现场机发 1013 请求校时，平台回 9013 后下发 1012，重发 1012 时换成当前时间。
+- **应答只看 Flag 的应答位**，和版本无关（`Hj212Commands.ackFor`）：1001、1013、1014、9015 回 9013；2000~2999、3015、3019、3020 以及 1011、1061、1063、3017、3018 的响应回 9014；9011~9014 和标准外的命令不回。业务层要自己回时用 `Builder.ackPolicy(...)` 替换。
+- **解析宽进、异常可查**：附录 C 示例里的毛病（逗号当分号、字段名前后空格、缺分号、`QN=…534,ST=32`、重复字段、省略号……）照样解析，每一处记在 `Hj212Packet.getAnomalies()`；`getItems()` 保留原始顺序和重复项；`ParseOptions.strict()` 严格校验。组包可选 `FormatStyle.ORDERED` 按原顺序原样输出（转发用）。
+- **长度上限**：数据段 1024 字节、CP 950 字节（表 2、表 3）。接收容忍到 9999 并记 `OVERSIZE_DATA` / `OVERSIZE_CP`；发出超限默认打日志照发，`Builder.oversizePolicy(REJECT)` 不发。
+- **分包**：按 MN + CN + PNUM + DataTime 归组（两版示例每包 QN 都不同），默认逐包交给 Listener，包上 `getSplitGroup()` 可去重；`Builder.splitMode(MERGE)` 收齐再合并。`splitListener` 回调收齐和超时缺包（可用来补采），服务端定时清理超时的组（`splitSweepInterval`，默认 10 秒）。转发到上级平台用 `Hj212Split.split(p, SplitOptions)`：每包新 QN，同时满足 1024 / 950。
+
+#### 9.2 平台下发与回包归属
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant L as 平台
+    participant C as Hj212CommandSender
+    participant D as 数采仪（现场机）
+
+    L->>C: send(Hj212Request.of(mn, "2061").param("BeginTime", …).param("EndTime", …))
+    C->>D: 2061（QN 严格递增，Flag 要求应答；平台下发的请求不加密）
+    alt overTime 秒没收到 9011
+        C->>D: 原样重发（QN 不变），最多 reCount 次（默认 10 秒 3 次）
+    end
+    D-->>C: 9011 请求应答（QnRtn=1，QN 同请求）
+    D-->>C: 2061 数据（每条新 QN，DataTime 落在请求时段内）
+    C-->>D: 9014（Flag 要求应答时）
+    Note over C: 归到请求上，标 requested 后也交给 Listener；每收到一包，执行超时重新计时
+    D-->>C: 9012 执行结果（ExeRtn=1，QN 同请求）
+    C->>L: Result（QnRtn、ExeRtn、数据）
+```
+
+- **回包归属**：9011、9012 和单条参数响应用请求的 QN；历史数据、日志、状态这类回包每条都是新 QN，按"同 MN、同 CN、已回 9011、DataTime 落在请求的 BeginTime~EndTime 内"归属，不带时间段的请求只接受参数、信息类响应。全版本适用。默认 STRICT：时段外的回包不归属，数据照样交给业务，只是不标 requested；`setAttributionPolicy(LENIENT)` 时唯一候选也归属并记异常。注意 2025 版提取用电历史也用 2011（附录 C.39），这期间实时上传的 DataTime 若正好落在时段内，协议层无法区分。
+- **执行超时**：从最近一次收到 9011 或回包起算（6.2.2），提取大量历史数据不会传到一半被判失败。
+- **重发**：默认按表 1 的 10 秒 3 次；`setRetry(mn, …)` 单台设备设置；下发 1000 成功后自动按设置的值更新这台设备。
+- **请求对象** `Hj212Request`：可指定 ST（同一 MN 用不同 ST 上报时，如 2025 C.36~C.40）、QN、是否要求应答、执行超时、加密方式。
+- **校时**：现场机发 1013，平台回 9013 后下发 1012；1013 带 PolId 时 1012 带同一个 PolId（设对应仪表的时间），重发时换成当前时间。
+
+#### 9.3 2025 版加密、激活、数据标记、编码字典
+
+- **加密按方向**（6.4.4，`Hj212Crypto.mustEncrypt(cn, direction, version)`）：现场机发的 2000~2999、3020 加密，1014 两个方向都加密（用旧密钥）；平台下发的 2xxx、3020 请求以及 9011~9015 都是明文。CRC 只有 256 种取值，不能凭"明文 CRC 对上"判断明文：解码器先解明文包头，再按 `KeyLookup.mode(mn)` 的登记处理（NONE 只认明文；OPTIONAL 明文 CRC 对上且不像密文才按明文；REQUIRED 只认密文，明文按 `Builder.plaintextPolicy` 丢弃或收下记异常）。下发 1014 的密钥从 `KeyLookup.currentKey(mn)` 取，没有密钥直接失败，不会明文发出新密钥；执行成功后回调 `Hj212KeyEvents`。
+- **联网激活**（1001 / 1002，6.8、附录 C.2、C.3）：MN 为空的数采仪不进会话表。1001 自动回 9013，记入待激活表并回调 `Hj212ActivationHandler.onHardwareInfo`；核对硬件指纹后调用 `Hj212CommandSender.activate(硬件序号, 新 MN)`，从原连接下发 1002，现场机用新 MN 回 9011 时按新 MN 上线。没激活就发其他数据默认丢弃（`Builder.unactivatedData(DELIVER)` 可交给业务）。
+- **数据标记**（`Hj212Flags`）：按版本和介质给名称、有效性、种类。2017 表 8 沿用原来的有效性约定；2025 表 10 / 11：F 废气叫停运、废水叫停排，不参与统计；T 超量程，废气按量程上限修正后有效、废水无效；B 在 2025 版是闷炉（生产工况）；未标记按附录 G 判定。`selectForStatistics` 按 8.1.1 e）、8.2.1 d）选取参与统计的数据。
+- **编码字典**（`Hj212Factors`）：按 2025 版附录 B 全表录入（水、气、声、工况、现场端信息、用电、关键生产工况），2017 版不同的行单独保存；`get(code)` 给 2025 版，`get(code, version)` 按版本；`d205xx` 这类带设备号的编码按实际编码查，`describe("d20105")` 给出说明。2005 版原编码按 ST 分水表、气表转换（`Hj212Versions.toCode2017(code, st)`）。
+
+0.2.0 相对 0.1 的行为变化和恢复旧行为的开关见 [CHANGELOG](CHANGELOG.md)。
 
 ### 10. SLP 智能储物柜 + 固件升级
 

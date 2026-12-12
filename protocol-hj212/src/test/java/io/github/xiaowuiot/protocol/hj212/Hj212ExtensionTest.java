@@ -23,7 +23,7 @@ class Hj212ExtensionTest {
 
     @AfterEach
     void tearDown() {
-        Hj212Factors.unregister("w99001");
+        Hj212Factors.unregister("w99901");
     }
 
     @Test
@@ -52,9 +52,9 @@ class Hj212ExtensionTest {
 
     @Test
     void customFactorCannotOverrideStandard() {
-        Hj212Factors.register("w99001", "雨水排口液位", "m", 2);
-        assertEquals("雨水排口液位", Hj212Factors.get("w99001").name);
-        assertTrue(Hj212Factors.get("w99001").custom);
+        Hj212Factors.register("w99901", "雨水排口液位", "m", 2);
+        assertEquals("雨水排口液位", Hj212Factors.get("w99901").name);
+        assertTrue(Hj212Factors.get("w99901").custom);
         assertThrows(IllegalArgumentException.class, () -> Hj212Factors.register("w01018", "我的 COD", "mg/L", 1));
         assertFalse(Hj212Factors.get("w01018").custom);
     }

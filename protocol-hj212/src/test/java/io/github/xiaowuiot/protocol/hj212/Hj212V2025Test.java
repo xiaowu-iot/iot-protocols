@@ -159,17 +159,33 @@ class Hj212V2025Test {
         Map<String, String> params = new LinkedHashMap<>();
         params.put("BeginTime", "20240601080000");
         params.put("EndTime", "20240601090000");
+        sender.setKeys(keys);
         sender.send(MN, "2061", params, 10);
         ByteBuf down = ch.readOutbound();
         byte[] bytes = ByteBufUtil.getBytes(down);
         down.release();
-        // 数据命令要加密：线路上看不到明文的 BeginTime，用设备的密钥能解开
-        assertFalse(new String(bytes, StandardCharsets.ISO_8859_1).contains("BeginTime"));
-        EmbeddedChannel dec = codecChannel(keys);
+        // 6.4.4：平台下发的 2061 请求不加密，只有现场机发的 2xxx、3020 和双向的 1014 加密
+        assertTrue(new String(bytes, StandardCharsets.ISO_8859_1).contains("BeginTime=20240601080000"));
+
+        // 下发 1014 用这台设备的当前密钥加密（附录 C.8）
+        Map<String, String> sk = new LinkedHashMap<>();
+        sk.put("SKCreateTime", "20240601085857223");
+        sk.put("NewSK", "1111111111111111");
+        sender.send(MN, Hj212Commands.SECRET_KEY, sk, 10);
+        down = ch.readOutbound();
+        bytes = ByteBufUtil.getBytes(down);
+        down.release();
+        assertFalse(new String(bytes, StandardCharsets.ISO_8859_1).contains("NewSK"));
+        EmbeddedChannel dec = new EmbeddedChannel(new ChannelInitializer<EmbeddedChannel>() {
+            @Override
+            protected void initChannel(EmbeddedChannel c) {
+                Hj212Codecs.addTo(c.pipeline(), keys, Hj212Codecs.Role.DEVICE, Hj212Codecs.PlaintextPolicy.REJECT);
+            }
+        });
         dec.writeInbound(Unpooled.wrappedBuffer(bytes));
         Hj212Packet decoded = dec.readInbound();
         assertTrue(decoded.isEncrypted());
-        assertEquals("20240601080000", decoded.getParam("BeginTime"));
+        assertEquals("1111111111111111", decoded.getParam("NewSK"));
     }
 
     @Test
@@ -314,7 +330,9 @@ class Hj212V2025Test {
     @Test
     void flagsAndCodes() {
         assertEquals("闷炉", Hj212Commands.flagName("B", Hj212Packet.VERSION_2025));
-        assertEquals("通讯异常", Hj212Commands.flagName("B", Hj212Packet.VERSION_2017));
+        // 按版本取名称用原文叫法（2017 表 8）；不分版本的旧方法仍叫通讯异常
+        assertEquals("与数采仪通讯异常", Hj212Commands.flagName("B", Hj212Packet.VERSION_2017));
+        assertEquals("通讯异常", Hj212Commands.flagName("B"));
         assertEquals("关键工况参数故障", Hj212Commands.flagName("Td", Hj212Packet.VERSION_2025));
         assertEquals("冷启动", Hj212Commands.flagName("Stc", Hj212Packet.VERSION_2025));
         assertTrue(Hj212Commands.isValidFlag("Sr"));

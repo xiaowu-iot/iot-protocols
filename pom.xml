@@ -6,7 +6,7 @@
 
     <groupId>io.github.xiaowuiot</groupId>
     <artifactId>iot-protocols</artifactId>
-    <version>0.1.0-SNAPSHOT</version>
+    <version>0.2.0</version>
     <packaging>pom</packaging>
     <name>iot-protocols</name>
     <description>物联网和车联网协议库：纯 Java + Netty，不依赖 Spring，兼容 JDK 8。JT/T 808、JT/T 1078、HJ 212、SLP、GB/T 28181，附报文解析器</description>
