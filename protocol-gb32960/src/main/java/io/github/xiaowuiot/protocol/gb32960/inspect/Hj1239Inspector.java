@@ -60,7 +60,8 @@ public class Hj1239Inspector extends Gb17691Inspector {
 
     @Override
     protected String defaultId() {
-        return "LDEMO000000000001";
+        // 校验位要对：登入、登出这些两个标准一样的报文靠 VIN 校验位认 HJ 1239
+        return "LDEMA000900000001";
     }
 
     @Override

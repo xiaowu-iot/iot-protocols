@@ -100,6 +100,14 @@ class Hj1322InspectorTest {
         String mein = "MEIN0000000000001";
         byte[] loginData = Hj1322.Login.encode(LocalDateTime.of(2026, 12, 14, 8, 0), 1, "89860000000000000001");
 
+        // 用解析器默认值构造的报文，自动识别要认回各自的标准
+        for (String cmd : new String[]{"0x01", "0x04"}) {
+            byte[] built1239 = new Hj1239Inspector().build(cmd, new HashMap<>());
+            assertTrue(hj1239.detect(built1239) > hj.detect(built1239), "HJ 1239 默认 VIN " + cmd);
+            byte[] built1322 = hj.build(cmd, new HashMap<>());
+            assertTrue(hj.detect(built1322) > hj1239.detect(built1322), "HJ 1322 默认 MEIN " + cmd);
+        }
+
         // 登入、登出两个标准一模一样：看识别码像不像 VIN
         byte[] machineLogin = wire(GbFrame.gb17691(Hj1322.LOGIN, mein, 1, GbFrame.PLAIN, loginData));
         assertTrue(hj.detect(machineLogin) > hj1239.detect(machineLogin), "MEIN 按 HJ 1322");
