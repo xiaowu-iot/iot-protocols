@@ -91,6 +91,38 @@ class Hj1322InspectorTest {
         assertEquals("车辆识别号（VIN）", f.getFields().get(0).getChildren().get(2).getName());
     }
 
+    @Test
+    void identicalDataUnitsAreToldApartByTheIdentifier() {
+        ProtocolInspector hj1239 = GbInspector.hj1239();
+        // 校验位对得上的 VIN（第 9 位 X）
+        String vin = "1M8GDM9AXKP042788";
+        assertTrue(Gb17691Inspector.vinCheckDigitOk(vin.getBytes(java.nio.charset.StandardCharsets.US_ASCII), 0));
+        String mein = "MEIN0000000000001";
+        byte[] loginData = Hj1322.Login.encode(LocalDateTime.of(2026, 12, 14, 8, 0), 1, "89860000000000000001");
+
+        // 登入、登出两个标准一模一样：看识别码像不像 VIN
+        byte[] machineLogin = wire(GbFrame.gb17691(Hj1322.LOGIN, mein, 1, GbFrame.PLAIN, loginData));
+        assertTrue(hj.detect(machineLogin) > hj1239.detect(machineLogin), "MEIN 按 HJ 1322");
+        byte[] vehicleLogin = wire(GbFrame.gb17691(Hj1239.LOGIN, vin, 1, GbFrame.PLAIN, loginData));
+        assertTrue(hj1239.detect(vehicleLogin) > hj.detect(vehicleLogin), "VIN 按 HJ 1239");
+
+        // 激活结果应答（两个标准一样）
+        byte[] result = wire(GbFrame.gb17691(Hj1322.ACTIVATION_RESULT, mein, 1, GbFrame.PLAIN,
+                Hj1322.ActivationResult.encode(1, 0)));
+        assertTrue(hj.detect(result) > hj1239.detect(result));
+
+        // HJ 1322 实时信息后面跟自定义信息类型：前面都对，仍按 HJ 1322
+        Hj1322.Realtime m = new Hj1322.Realtime();
+        m.time = LocalDateTime.of(2026, 12, 14, 8, 0);
+        m.position = Hj1322.Position.of(113.9, 22.5);
+        m.stream = new Hj1322.Stream();
+        byte[] std = m.encode();
+        byte[] custom = java.util.Arrays.copyOf(std, std.length + 3);
+        custom[std.length] = (byte) 0xA0;
+        byte[] withCustom = wire(GbFrame.gb17691(Hj1322.REALTIME, vin, 1, GbFrame.PLAIN, custom));
+        assertTrue(hj.detect(withCustom) > hj1239.detect(withCustom), "数据单元说得通比识别码优先");
+    }
+
     private static byte[] wire(GbFrame frame) {
         ByteBuf out = Unpooled.buffer();
         frame.encode(out);

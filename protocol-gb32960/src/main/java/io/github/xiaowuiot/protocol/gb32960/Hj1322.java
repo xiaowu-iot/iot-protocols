@@ -3,13 +3,7 @@ package io.github.xiaowuiot.protocol.gb32960;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.ascii;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.nullIfFe;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.readSignature;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.u;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.ui;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.w;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.writeSignature;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.*;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
@@ -58,7 +52,9 @@ public final class Hj1322 {
     }
 
     /**
-     * 机械登入 0x01：采集时间 6 | 登入流水号 WORD | SIM 卡 ICCID 20（和 HJ 1239 一样）。
+     * 机械登入 0x01（表 C.4）：采集时间 6 | 登入流水号 WORD | SIM 卡 ICCID（原文没写长度，GB 17691 是 20）。
+     * 表 C.4 把 ICCID 的起始字节印作 10（按前面的字段应为 8）；ICCID 读流水号后面剩下的全部字节、只留字母和数字，
+     * 两种排法、19 位或 20 位都能读对。编码按起始字节 8、20 字节。
      * 登出 0x04 的数据单元和 GB/T 32960 一样，用 {@link Gb32960.Logout}；校时 0x06 数据单元为空
      */
     public static final class Login {
@@ -69,9 +65,9 @@ public final class Hj1322 {
         public static Login decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             Login l = new Login();
-            l.time = GbFrame.readTime(b);
-            l.serial = b.readableBytes() >= 2 ? b.readUnsignedShort() : 0;
-            l.iccid = b.readableBytes() >= 20 ? b.readCharSequence(20, StandardCharsets.US_ASCII).toString().trim() : "";
+            l.time = time(b);
+            l.serial = word(b);
+            l.iccid = iccid(b);
             return l;
         }
 
@@ -132,7 +128,8 @@ public final class Hj1322 {
     }
 
     /**
-     * 0x01 排放控制诊断信息（表 C.10）
+     * 0x01 排放控制诊断信息（表 C.10）。诊断协议、报警灯、故障码总数 0xFE 无效；
+     * 故障码总数有效范围 0~253，大于 253 的都当无效，用 {@link #faultCountInvalid} 和 0 个故障区分开
      */
     public static final class Diag {
         public LocalDateTime time;
@@ -140,6 +137,8 @@ public final class Hj1322 {
         public Integer protocol;
         /** 排放控制报警灯：0 未点亮，1 点亮，2 闪烁 */
         public Integer lamp;
+        /** 故障码总数是无效值（终端读不到故障码），这时 {@link #faultCodes} 为空 */
+        public boolean faultCountInvalid;
         public final List<Long> faultCodes = new ArrayList<>();
     }
 
@@ -327,22 +326,25 @@ public final class Hj1322 {
         public byte[] signS;
         /** 没解析的字节数（不认识的信息类型及之后的内容） */
         public int unparsed;
+        /** 解析停在了哪个信息类型上（不认识的或自定义类型：自定义类型没有长度，后面读不了），-1 表示没有 */
+        public int stopType = -1;
 
         public static Realtime decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             Realtime r = new Realtime();
-            r.time = GbFrame.readTime(b);
-            r.flow = b.readUnsignedShort();
+            r.time = time(b);
+            r.flow = word(b);
             if (b.readableBytes() < 9) {
                 r.unparsed = b.readableBytes();
                 return r;
             }
             r.position = Position.read(b);
-            while (b.readableBytes() >= 7) {
+            while (b.isReadable()) {
                 int at = b.readerIndex();
                 int type = b.getUnsignedByte(at);
                 int len = bodyLength(b, type, at);
                 if (len < 0 || b.readableBytes() < 7 + len) {
+                    r.stopType = type;
                     break;
                 }
                 b.skipBytes(1);
@@ -354,7 +356,8 @@ public final class Hj1322 {
                     x.protocol = nullIfFe(b.readUnsignedByte());
                     x.lamp = nullIfFe(b.readUnsignedByte());
                     int n = b.readUnsignedByte();
-                    for (int i = 0; i < (n == 0xFE ? 0 : n); i++) {
+                    x.faultCountInvalid = !faultCountValid(n);
+                    for (int i = 0; i < (x.faultCountInvalid ? 0 : n); i++) {
                         x.faultCodes.add(b.readUnsignedInt());
                     }
                     if (r.diag == null) {
@@ -388,6 +391,10 @@ public final class Hj1322 {
                 r.signS = sign[1];
             }
             r.unparsed = b.readableBytes();
+            if (r.unparsed == 0) {
+                // 停下来的地方是签名（R 的长度字节），不算
+                r.stopType = -1;
+            }
             return r;
         }
 
@@ -399,7 +406,7 @@ public final class Hj1322 {
                         return -1;
                     }
                     int n = b.getUnsignedByte(at + 7 + 2);
-                    return 3 + (n == 0xFE ? 0 : n) * 4;
+                    return 3 + (faultCountValid(n) ? n : 0) * 4;
                 case TYPE_STREAM:
                     return STREAM_LENGTH;
                 case TYPE_TWC:
@@ -428,9 +435,11 @@ public final class Hj1322 {
                 b.writeByte(TYPE_DIAG);
                 GbFrame.writeTime(b, diag.time != null ? diag.time : time);
                 b.writeByte(diag.protocol == null ? 0xFE : diag.protocol).writeByte(diag.lamp == null ? 0xFE : diag.lamp)
-                        .writeByte(diag.faultCodes.size());
-                for (long c : diag.faultCodes) {
-                    b.writeInt((int) c);
+                        .writeByte(diag.faultCountInvalid ? 0xFE : diag.faultCodes.size());
+                if (!diag.faultCountInvalid) {
+                    for (long c : diag.faultCodes) {
+                        b.writeInt((int) c);
+                    }
                 }
             }
             if (stream != null) {
@@ -464,8 +473,8 @@ public final class Hj1322 {
         public static RemovalAlarm decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             RemovalAlarm a = new RemovalAlarm();
-            a.time = GbFrame.readTime(b);
-            a.serial = b.readUnsignedShort();
+            a.time = time(b);
+            a.serial = word(b);
             if (b.readableBytes() >= 9) {
                 a.position = Position.read(b);
             }
@@ -487,13 +496,14 @@ public final class Hj1322 {
 
     /**
      * 激活信息 0x07（表 C.16、C.17）。车载排放终端：采集时间 6 | 芯片 ID 16 | 公钥 64 | MEIN 17 | 签名；
-     * 车载定位终端：采集时间 6 | MEIN 17
+     * 车载定位终端：采集时间 6 | MEIN 17。公钥是 SM2 公钥的 64 个原始字节（X、Y 各 32），以大写十六进制给出
      */
     public static final class Activation {
         public LocalDateTime time;
         /** 车载定位终端的激活信息（只有时间和 MEIN） */
         public boolean positioningTerminal;
         public String chipId;
+        /** 公钥，128 位十六进制 */
         public String publicKey;
         public String mein;
         public byte[] signR;
@@ -502,14 +512,14 @@ public final class Hj1322 {
         public static Activation decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             Activation a = new Activation();
-            a.time = GbFrame.readTime(b);
-            if (b.readableBytes() == 17) {
+            a.time = time(b);
+            if (b.readableBytes() <= 17) {
                 a.positioningTerminal = true;
                 a.mein = ascii(b, 17);
                 return a;
             }
             a.chipId = ascii(b, 16);
-            a.publicKey = ascii(b, 64);
+            a.publicKey = hex(b, 64);
             a.mein = ascii(b, 17);
             byte[][] sign = readSignature(b);
             if (sign != null) {
@@ -524,7 +534,7 @@ public final class Hj1322 {
             GbFrame.writeTime(b, time);
             if (!positioningTerminal) {
                 Gb32960.writeAscii(b, chipId, 16);
-                Gb32960.writeAscii(b, publicKey, 64);
+                writeHex(b, publicKey, 64);
             }
             Gb32960.writeAscii(b, mein, 17);
             if (!positioningTerminal) {

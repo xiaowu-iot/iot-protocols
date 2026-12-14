@@ -1,5 +1,6 @@
 package io.github.xiaowuiot.protocol.gb32960.server;
 
+import io.github.xiaowuiot.protocol.codec.session.Session;
 import io.github.xiaowuiot.protocol.gb32960.Gb32960;
 import io.github.xiaowuiot.protocol.gb32960.GbFrame;
 import io.github.xiaowuiot.protocol.gb32960.GbFrameDecoder;
@@ -22,6 +23,7 @@ import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -165,6 +167,52 @@ class Gb32960ServerTest {
         assertNull(server.getSessions().get(mein), "登出后结束会话");
         assertEquals(4, received.size());
         ch.finishAndReleaseAll();
+    }
+
+    @Test
+    void removalAlarmAndActivationArriveWithoutLogin() {
+        List<Session> sessions = new ArrayList<>();
+        Gb32960Server server = Gb32960Server.builder().port(0).clock(CLOCK).dialect(Gb32960Server.Dialect.HJ1322)
+                .loginFilter((mein, f) -> mein.startsWith("MEIN"))
+                .listener((session, frame) -> {
+                    received.add(frame);
+                    sessions.add(session);
+                    return CompletableFuture.completedFuture(null);
+                }).build();
+        EmbeddedChannel ch = channel(server);
+        String mein = "MEIN0000000000001";
+
+        // 没登入：拆除报警、激活信息照样交给监听器（会话为 null），实时信息还是丢弃
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.REMOVAL_ALARM, mein, 1, GbFrame.PLAIN,
+                Hj1322.RemovalAlarm.encode(T, 1, Hj1322.Position.of(113.9, 22.5)))));
+        Hj1322.Activation act = new Hj1322.Activation();
+        act.time = T;
+        act.positioningTerminal = true;
+        act.mein = mein;
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.ACTIVATION, mein, 1, GbFrame.PLAIN, act.encode())));
+        Hj1322.Realtime rt = new Hj1322.Realtime();
+        rt.time = T;
+        assertNull(sendRaw(ch, GbFrame.gb17691(Hj1322.REALTIME, mein, 1, GbFrame.PLAIN, rt.encode())));
+
+        assertEquals(2, received.size());
+        assertEquals(Hj1322.REMOVAL_ALARM, received.get(0).command);
+        assertEquals(Hj1322.ACTIVATION, received.get(1).command);
+        assertNull(sessions.get(0));
+        assertNull(server.getSessions().get(mein), "不建会话");
+        ch.finishAndReleaseAll();
+
+        assertTrue(Gb32960Server.Dialect.HJ1239.allowedWithoutLogin(Hj1239.REMOVAL_ALARM));
+        assertTrue(Gb32960Server.Dialect.HJ1239.allowedWithoutLogin(Hj1239.ACTIVATION));
+        assertFalse(Gb32960Server.Dialect.HJ1239.allowedWithoutLogin(Hj1239.REALTIME));
+        assertFalse(Gb32960Server.Dialect.GB32960.allowedWithoutLogin(Gb32960.REALTIME));
+    }
+
+    @Test
+    void idleTimeoutDefaultsPerStandard() {
+        assertEquals(180, Gb32960Server.Dialect.GB32960.defaultIdleSeconds());
+        assertEquals(180, Gb32960Server.Dialect.HJ1239.defaultIdleSeconds());
+        // HJ 1322 要求至少每 10 分钟传一次
+        assertEquals(900, Gb32960Server.Dialect.HJ1322.defaultIdleSeconds());
     }
 
     @Test

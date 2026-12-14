@@ -13,6 +13,9 @@ import java.util.concurrent.CompletionStage;
  * 失败就不回，终端会重发。实时、补发信息本来就不应答，返回值只用来记失败日志。
  * <p>
  * 在 IO 线程里调用，不能阻塞。
+ * <p>
+ * 没登入的连接发来的帧，会话为 null：关了 requireLogin 时的所有帧，以及 HJ 1239 / HJ 1322 的拆除报警、激活信息
+ * （这时识别码是终端自报的，没经过登入校验）。
  */
 @FunctionalInterface
 public interface Gb32960Listener {

@@ -33,11 +33,17 @@ public class Gb32960Server {
      * 三个标准切包方式相同，帧头排布和命令字不同
      */
     public enum Dialect {
-        GB32960("gb32960", "GB/T 32960 接入服务", GbFrame.Header.GB32960, Gb32960.LOGIN, Gb32960.LOGOUT, Gb32960.HEARTBEAT, Gb32960.TIME_SYNC),
-        /** HJ 1239 重型车：GB 17691 帧头（没有应答标志），没有单独的心跳命令 */
-        HJ1239("hj1239", "HJ 1239 接入服务", GbFrame.Header.GB17691, Hj1239.LOGIN, Hj1239.LOGOUT, -1, Hj1239.TIME_SYNC),
-        /** HJ 1322 非道路移动机械：GB 17691 帧头（没有应答标志），会话按机械环保代码 MEIN 区分 */
-        HJ1322("hj1322", "HJ 1322 接入服务", GbFrame.Header.GB17691, Hj1322.LOGIN, Hj1322.LOGOUT, -1, Hj1322.TIME_SYNC);
+        GB32960("gb32960", "GB/T 32960 接入服务", GbFrame.Header.GB32960, Gb32960.LOGIN, Gb32960.LOGOUT, Gb32960.HEARTBEAT,
+                Gb32960.TIME_SYNC, 180),
+        /** HJ 1239 重型车：GB 17691 帧头（没有应答标志），没有单独的心跳命令。拆除报警、激活信息不用先登入 */
+        HJ1239("hj1239", "HJ 1239 接入服务", GbFrame.Header.GB17691, Hj1239.LOGIN, Hj1239.LOGOUT, -1, Hj1239.TIME_SYNC, 180,
+                Hj1239.REMOVAL_ALARM, Hj1239.ACTIVATION),
+        /**
+         * HJ 1322 非道路移动机械：GB 17691 帧头（没有应答标志），会话按机械环保代码 MEIN 区分。
+         * 原文要求至少每 10 分钟传一次，读空闲默认 900 秒。拆除报警、激活信息不用先登入
+         */
+        HJ1322("hj1322", "HJ 1322 接入服务", GbFrame.Header.GB17691, Hj1322.LOGIN, Hj1322.LOGOUT, -1, Hj1322.TIME_SYNC, 900,
+                Hj1322.REMOVAL_ALARM, Hj1322.ACTIVATION);
 
         final String protocol;
         final String serverName;
@@ -46,8 +52,12 @@ public class Gb32960Server {
         final int logout;
         final int heartbeat;
         final int timeSync;
+        final int defaultIdleSeconds;
+        /** 没登入也处理的命令（交给监听器时会话为 null） */
+        final int[] withoutLogin;
 
-        Dialect(String protocol, String serverName, GbFrame.Header header, int login, int logout, int heartbeat, int timeSync) {
+        Dialect(String protocol, String serverName, GbFrame.Header header, int login, int logout, int heartbeat, int timeSync,
+                int defaultIdleSeconds, int... withoutLogin) {
             this.protocol = protocol;
             this.serverName = serverName;
             this.header = header;
@@ -55,6 +65,23 @@ public class Gb32960Server {
             this.logout = logout;
             this.heartbeat = heartbeat;
             this.timeSync = timeSync;
+            this.defaultIdleSeconds = defaultIdleSeconds;
+            this.withoutLogin = withoutLogin;
+        }
+
+        /** 读空闲超时默认值（秒）：GB/T 32960、HJ 1239 180 秒，HJ 1322 900 秒 */
+        public int defaultIdleSeconds() {
+            return defaultIdleSeconds;
+        }
+
+        /** 没登入也处理的命令：HJ 1239 / HJ 1322 的拆除报警、激活信息（终端可能在登入前或没登入时发） */
+        public boolean allowedWithoutLogin(int command) {
+            for (int c : withoutLogin) {
+                if (c == command) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /** 会话里的协议名 */
@@ -91,9 +118,11 @@ public class Gb32960Server {
         Gb32960ServerHandler handler = new Gb32960ServerHandler(dialect, sessions,
                 b.listener != null ? b.listener : Gb32960Listener.NOOP, filter, b.requireLogin, b.clock);
         Consumer<ChannelPipeline> customizer = b.pipelineCustomizer;
-        this.server = new TcpServer(dialect.serverName, dialect.protocol, b.port, b.idleSeconds, b.workerThreads,
+        int idleSeconds = b.idleSeconds > 0 ? b.idleSeconds : dialect.defaultIdleSeconds;
+        int maxDataLength = b.maxDataLength;
+        this.server = new TcpServer(dialect.serverName, dialect.protocol, b.port, idleSeconds, b.workerThreads,
                 pipeline -> {
-                    pipeline.addLast("gbFrameDecoder", new GbFrameDecoder(dialect.header))
+                    pipeline.addLast("gbFrameDecoder", new GbFrameDecoder(dialect.header, maxDataLength))
                             .addLast("gbFrameEncoder", ENCODER)
                             .addLast("handler", handler);
                     if (customizer != null) {
@@ -144,7 +173,8 @@ public class Gb32960Server {
         private Dialect dialect = Dialect.GB32960;
         private int port = 32960;
         private String bindAddress;
-        private int idleSeconds = 180;
+        private int idleSeconds;
+        private int maxDataLength = GbFrameDecoder.MAX_DATA_LENGTH;
         private int workerThreads;
         private SessionManager sessions;
         private Gb32960Listener listener;
@@ -178,10 +208,18 @@ public class Gb32960Server {
         }
 
         /**
-         * 读空闲超时，默认 180 秒。标准里心跳周期一般 10~60 秒，实时信息 10~30 秒一条，按现场调
+         * 读空闲超时，不设置（0）时按标准：GB/T 32960、HJ 1239 180 秒，HJ 1322 900 秒（原文要求至少每 10 分钟传一次）
          */
         public Builder idleSeconds(int idleSeconds) {
             this.idleSeconds = idleSeconds;
+            return this;
+        }
+
+        /**
+         * 数据单元长度上限，默认 65531（标准规定的最大值）。超过的当假包头跳过
+         */
+        public Builder maxDataLength(int maxDataLength) {
+            this.maxDataLength = maxDataLength;
             return this;
         }
 
@@ -215,7 +253,8 @@ public class Gb32960Server {
         }
 
         /**
-         * 没登入的连接发来的数据是否拒绝，默认 true
+         * 没登入的连接发来的数据是否拒绝，默认 true。HJ 1239 / HJ 1322 的拆除报警、激活信息不受这个限制，
+         * 没登入时也交给监听器（会话为 null，识别码是终端自报的，没经过登入校验）
          */
         public Builder requireLogin(boolean requireLogin) {
             this.requireLogin = requireLogin;

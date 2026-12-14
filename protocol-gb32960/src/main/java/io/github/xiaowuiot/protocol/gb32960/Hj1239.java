@@ -8,14 +8,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.ascii;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.dw;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.nullIfFe;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.readSignature;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.u;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.ui;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.w;
-import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.writeSignature;
+import static io.github.xiaowuiot.protocol.gb32960.EmissionFields.*;
 
 /**
  * HJ 1239.3—2021 重型车排放远程监控（车载终端通信协议）。帧头按 GB 17691—2018 附录 Q 表 Q.2（{@link GbFrame.Header#GB17691}）：
@@ -62,6 +55,7 @@ public final class Hj1239 {
 
     /**
      * 车辆登入 0x01（GB 17691 表 Q.4）：采集时间 6 | 登入流水号 WORD | SIM 卡 ICCID 20。
+     * ICCID 读流水号后面剩下的全部字节、只留字母和数字，19 位的也能读对。
      * 登出 0x04 的数据单元和 GB/T 32960 一样，用 {@link Gb32960.Logout}；校时 0x05 数据单元为空
      */
     public static final class Login {
@@ -72,9 +66,9 @@ public final class Hj1239 {
         public static Login decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             Login l = new Login();
-            l.time = GbFrame.readTime(b);
-            l.serial = b.readableBytes() >= 2 ? b.readUnsignedShort() : 0;
-            l.iccid = b.readableBytes() >= 20 ? b.readCharSequence(20, StandardCharsets.US_ASCII).toString().trim() : "";
+            l.time = time(b);
+            l.serial = word(b);
+            l.iccid = iccid(b);
             return l;
         }
 
@@ -142,7 +136,9 @@ public final class Hj1239 {
     }
 
     /**
-     * 0x01 OBD 信息（表 9）
+     * 0x01 OBD 信息（表 9）。
+     * 诊断协议、故障灯 0xFE 无效；软件标定识别号、CVN、IUPR 整段 0xFF 无效；故障码总数 0~253，0xFF 无效
+     * （大于 253 的都当无效，用 {@link #faultCountInvalid} 和 0 个故障区分开）。原文没给诊断支持、就绪状态的无效值，按原值给出。
      */
     public static final class Obd {
         public LocalDateTime time;
@@ -155,30 +151,32 @@ public final class Hj1239 {
         /** 诊断就绪状态，每位 1 = 测试未完成 */
         public Integer readiness;
         public String vin;
-        /** 软件标定识别号 */
+        /** 软件标定识别号，原样给出（原文规定不足 18 位在后面补字符「0」，补的 0 不去掉） */
         public String calId;
-        /** 标定验证码 */
+        /** 标定验证码，同上 */
         public String cvn;
-        /** 在用监测频率，36 字节原样（十六进制） */
+        /** 在用监测频率，36 字节原样（十六进制），无效时为空 */
         public String iupr;
+        /** 故障码总数是无效值（终端读不到故障码），这时 {@link #faultCodes} 为空 */
+        public boolean faultCountInvalid;
         public final List<Long> faultCodes = new ArrayList<>();
 
         static Obd read(ByteBuf b) {
             Obd o = new Obd();
             o.protocol = nullIfFe(b.readUnsignedByte());
             o.mil = nullIfFe(b.readUnsignedByte());
-            int support = b.readUnsignedShort();
-            int ready = b.readUnsignedShort();
-            o.diagSupport = support == 0xFFFF ? null : support;
-            o.readiness = ready == 0xFFFF ? null : ready;
-            o.vin = ascii(b, 17);
-            o.calId = ascii(b, 18);
-            o.cvn = ascii(b, 18);
-            byte[] iupr = new byte[36];
-            b.readBytes(iupr);
-            o.iupr = io.netty.buffer.ByteBufUtil.hexDump(iupr).toUpperCase();
+            o.diagSupport = b.readUnsignedShort();
+            o.readiness = b.readUnsignedShort();
+            o.vin = asciiOrNull(b, 17);
+            o.calId = asciiOrNull(b, 18);
+            o.cvn = asciiOrNull(b, 18);
+            o.iupr = allFf(b, 36) ? null : hex(b, 36);
+            if (o.iupr == null) {
+                b.skipBytes(36);
+            }
             int n = b.readUnsignedByte();
-            for (int i = 0; i < (n == 0xFE ? 0 : n); i++) {
+            o.faultCountInvalid = !faultCountValid(n);
+            for (int i = 0; i < (o.faultCountInvalid ? 0 : n); i++) {
                 o.faultCodes.add(b.readUnsignedInt());
             }
             return o;
@@ -186,15 +184,23 @@ public final class Hj1239 {
 
         void write(ByteBuf b) {
             b.writeByte(protocol == null ? 0xFE : protocol).writeByte(mil == null ? 0xFE : mil)
-                    .writeShort(diagSupport == null ? 0xFFFF : diagSupport).writeShort(readiness == null ? 0xFFFF : readiness);
-            Gb32960.writeAscii(b, vin, 17);
-            Gb32960.writeAscii(b, calId, 18);
-            Gb32960.writeAscii(b, cvn, 18);
-            byte[] raw = new byte[36];
-            if (iupr != null && iupr.length() == 72) {
-                raw = io.netty.buffer.ByteBufUtil.decodeHexDump(iupr);
+                    .writeShort(diagSupport == null ? 0 : diagSupport).writeShort(readiness == null ? 0 : readiness);
+            if (vin == null) {
+                writeFf(b, 17);
+            } else {
+                Gb32960.writeAscii(b, vin, 17);
             }
-            b.writeBytes(raw);
+            writeZeroPadded(b, calId, 18);
+            writeZeroPadded(b, cvn, 18);
+            if (iupr != null && iupr.length() == 72) {
+                b.writeBytes(io.netty.buffer.ByteBufUtil.decodeHexDump(iupr));
+            } else {
+                writeFf(b, 36);
+            }
+            if (faultCountInvalid) {
+                b.writeByte(0xFF);
+                return;
+            }
             b.writeByte(faultCodes.size());
             for (long c : faultCodes) {
                 b.writeInt((int) c);
@@ -411,6 +417,8 @@ public final class Hj1239 {
         public byte[] signS;
         /** 没解析的字节数（不认识的信息类型及之后的内容） */
         public int unparsed;
+        /** 解析停在了哪个信息类型上（不认识的或自定义类型：自定义类型没有长度，后面读不了），-1 表示没有 */
+        public int stopType = -1;
 
         /**
          * 位置：DPF/SCR 数据流优先，没有时取 TWC 数据流，都没有为空
@@ -425,13 +433,14 @@ public final class Hj1239 {
         public static Realtime decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             Realtime r = new Realtime();
-            r.time = GbFrame.readTime(b);
-            r.flow = b.readableBytes() >= 2 ? b.readUnsignedShort() : 0;
-            while (b.readableBytes() >= 7) {
+            r.time = time(b);
+            r.flow = word(b);
+            while (b.isReadable()) {
                 int at = b.readerIndex();
                 int type = b.getUnsignedByte(at);
                 int len = bodyLength(b, type, at);
                 if (len < 0 || b.readableBytes() < 7 + len) {
+                    r.stopType = type;
                     break;
                 }
                 b.skipBytes(1);
@@ -476,6 +485,10 @@ public final class Hj1239 {
                 r.signS = sign[1];
             }
             r.unparsed = b.readableBytes();
+            if (r.unparsed == 0) {
+                // 停下来的地方是签名（R 的长度字节），不算
+                r.stopType = -1;
+            }
             return r;
         }
 
@@ -487,7 +500,7 @@ public final class Hj1239 {
                         return -1;
                     }
                     int n = b.getUnsignedByte(at + 7 + OBD_FIXED_LENGTH - 1);
-                    return OBD_FIXED_LENGTH + (n == 0xFE ? 0 : n) * 4;
+                    return OBD_FIXED_LENGTH + (faultCountValid(n) ? n : 0) * 4;
                 case TYPE_STREAM:
                     return STREAM_LENGTH;
                 case TYPE_TWC:
@@ -552,8 +565,8 @@ public final class Hj1239 {
         public static RemovalAlarm decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             RemovalAlarm a = new RemovalAlarm();
-            a.time = GbFrame.readTime(b);
-            a.serial = b.readUnsignedShort();
+            a.time = time(b);
+            a.serial = word(b);
             if (b.readableBytes() >= 9) {
                 a.location = Location.read(b, false);
             }
@@ -571,11 +584,13 @@ public final class Hj1239 {
 
     /**
      * 激活信息 0x07（表 12）：采集时间 6 | 芯片 ID 16 | 公钥 64 | VIN 17 | 签名。
+     * 公钥是 SM2 公钥的 64 个原始字节（X、Y 各 32），以大写十六进制给出。
      * 激活信息应答 0x08（表 13，下行）和 HJ 1322 相同，用 {@link Hj1322.ActivationResult}
      */
     public static final class Activation {
         public LocalDateTime time;
         public String chipId;
+        /** 公钥，128 位十六进制 */
         public String publicKey;
         public String vin;
         public byte[] signR;
@@ -584,9 +599,9 @@ public final class Hj1239 {
         public static Activation decode(byte[] d) {
             ByteBuf b = Unpooled.wrappedBuffer(d);
             Activation a = new Activation();
-            a.time = GbFrame.readTime(b);
+            a.time = time(b);
             a.chipId = ascii(b, 16);
-            a.publicKey = ascii(b, 64);
+            a.publicKey = hex(b, 64);
             a.vin = ascii(b, 17);
             byte[][] sign = readSignature(b);
             if (sign != null) {
@@ -600,7 +615,7 @@ public final class Hj1239 {
             ByteBuf b = Unpooled.buffer(128);
             GbFrame.writeTime(b, time);
             Gb32960.writeAscii(b, chipId, 16);
-            Gb32960.writeAscii(b, publicKey, 64);
+            writeHex(b, publicKey, 64);
             Gb32960.writeAscii(b, vin, 17);
             writeSignature(b, signR, signS);
             return Gb32960.bytes(b);

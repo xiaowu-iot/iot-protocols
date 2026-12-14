@@ -25,7 +25,8 @@ import java.util.Map;
  * 帧头第 3 字节起是 17 位识别码、第 20 字节是终端软件版本号，没有应答标志。两个标准命令字和数据单元不同，由子类给出。
  * <p>
  * 自动识别看第 3 字节：GB/T 32960 帧头那里是应答标志（0xFE、0x01~0x03），GB 17691 帧头是识别码的第一个字符；
- * HJ 1239 和 HJ 1322 之间再看数据单元能不能按该标准完整解析（登入、登出两个标准一样，分不出来时按 HJ 1239）。
+ * HJ 1239 和 HJ 1322 之间先看数据单元能不能按该标准完整解析；登入、登出、激活这些两个标准一样的，
+ * 再看识别码的 VIN 校验位：对得上按 HJ 1239（VIN），对不上按 HJ 1322（MEIN）。
  */
 public abstract class Gb17691Inspector implements ProtocolInspector {
 
@@ -69,9 +70,44 @@ public abstract class Gb17691Inspector implements ProtocolInspector {
     /** 数据单元按本标准能不能完整解析（自动识别用） */
     protected abstract boolean plausible(int cmd, byte[] d);
 
-    /** 两个标准都说得通时的先后，大的优先 */
-    protected int preference() {
-        return 0;
+    /** 识别码是车辆识别代号 VIN（HJ 1239）还是机械环保代码 MEIN（HJ 1322） */
+    protected abstract boolean vinIdentifier();
+
+    /**
+     * VIN 校验位（GB 16735 / ISO 3779，第 9 位）对得上。登入、登出、激活这几种数据单元两个标准一模一样，
+     * 只能看识别码像不像 VIN：对得上按 HJ 1239，对不上按 HJ 1322（MEIN 碰巧对上的概率约 1/11）
+     */
+    static boolean vinCheckDigitOk(byte[] data, int at) {
+        if (data.length < at + 17) {
+            return false;
+        }
+        final int[] weights = {8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2};
+        int sum = 0;
+        for (int i = 0; i < 17; i++) {
+            int v = vinValue((char) (data[at + i] & 0xFF));
+            if (v < 0) {
+                return false;
+            }
+            sum += v * weights[i];
+        }
+        int check = sum % 11;
+        char expected = check == 10 ? 'X' : (char) ('0' + check);
+        return (char) (data[at + 8] & 0xFF) == expected;
+    }
+
+    private static int vinValue(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        String letters = "ABCDEFGHJKLMNPRSTUVWXYZ";
+        int[] values = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 7, 9, 2, 3, 4, 5, 6, 7, 8, 9};
+        int i = letters.indexOf(c);
+        return i < 0 ? -1 : values[i];
+    }
+
+    /** 实时信息停在了本标准的自定义信息类型上（自定义类型没有长度，后面读不了，但前面都对） */
+    protected static boolean stoppedAtCustom(int stopType, int customFrom) {
+        return stopType >= customFrom && stopType <= 0xFE;
     }
 
     @Override
@@ -96,7 +132,8 @@ public abstract class Gb17691Inspector implements ProtocolInspector {
                 } catch (RuntimeException e) {
                     ok = false;
                 }
-                return 96 + (ok ? 2 : 0) + preference();
+                boolean idMatches = vinCheckDigitOk(data, start + 3) == vinIdentifier();
+                return 96 + (ok ? 2 : 0) + (idMatches ? 1 : 0);
             }
         }
         return idChar ? 32 : 20;

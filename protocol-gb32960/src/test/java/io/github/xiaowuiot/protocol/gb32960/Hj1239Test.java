@@ -89,7 +89,9 @@ class Hj1239Test {
         assertEquals(1, back.obd.mil);
         assertEquals(0x1234, back.obd.diagSupport);
         assertEquals(VIN, back.obd.vin);
-        assertEquals("CAL0001", back.obd.calId);
+        // 原文规定不足 18 位在后面补字符「0」，补的 0 原样读出
+        assertEquals("CAL000100000000000", back.obd.calId);
+        assertEquals("CVN000100000000000", back.obd.cvn);
         assertEquals(0x00C0FE01L, back.obd.faultCodes.get(0));
         assertEquals(T, back.stream.time);
         assertEquals(56.25, back.stream.speed);
@@ -149,7 +151,7 @@ class Hj1239Test {
         Hj1239.Activation act = new Hj1239.Activation();
         act.time = T;
         act.chipId = "CHIP000000000001";
-        act.publicKey = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        act.publicKey = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"; // SM2 公钥 64 字节，十六进制 128 位
         act.vin = VIN;
         act.signR = new byte[]{1};
         act.signS = new byte[]{2, 3};

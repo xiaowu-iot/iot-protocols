@@ -566,6 +566,8 @@ Gb32960Server mach = Gb32960Server.builder().dialect(Gb32960Server.Dialect.HJ132
 
 登入后才有会话（按 VIN / MEIN）。GB/T 32960 的登入、登出、心跳、校时在监听器返回的 future 成功后应答，失败不回、等终端重发；
 HJ 1239 / HJ 1322 没有应答标志，只有校时回平台当前时间，登出处理成功后结束会话。
+HJ 1239 / HJ 1322 的拆除报警、激活信息没登入也交给监听器（会话为 null，识别码是终端自报的）。
+读空闲超时不设置时按标准：GB/T 32960、HJ 1239 180 秒，HJ 1322 900 秒（原文要求至少每 10 分钟传一次）。
 
 | | HJ 1239（HJ 1239.3—2021） | HJ 1322（HJ 1322—2023 附录 C） |
 |---|---|---|
@@ -576,7 +578,9 @@ HJ 1239 / HJ 1322 没有应答标志，只有校时回平台当前时间，登�
 | 定位状态位 | bit1 南纬、bit2 西经 | bit1 西经、bit2 南纬、bit3 终端与机械断开 |
 
 数据单元 `Gb32960.Login` / `Logout` / `heartbeat()` / `TimeSync`、`Hj1239.Login` / `Realtime` / `RemovalAlarm` / `Activation`、`Hj1322.*`。
-无效值（0xFF / 0xFFFF）解出来是 `null`。自己解析 GB 17691 帧头用 `new GbFrameDecoder(GbFrame.Header.GB17691)`，构造用 `GbFrame.gb17691(...)`；编码器 `GbFrameEncoder` 两种帧头通用。
+无效值（0xFF / 0xFFFF）解出来是 `null`；故障码总数无效（HJ 1239 0xFF、HJ 1322 0xFE）时 `faultCountInvalid` 为 true，和 0 个故障分开。
+HJ 1239 的软件标定识别号、CVN 按原文不足补字符「0」，原样读出；激活信息的公钥是 64 字节二进制，以十六进制给出。
+自己解析 GB 17691 帧头用 `new GbFrameDecoder(GbFrame.Header.GB17691)`，构造用 `GbFrame.gb17691(...)`；编码器 `GbFrameEncoder` 两种帧头通用。
 
 ### 7. GB/T 28181 视频监控联网（信令）
 

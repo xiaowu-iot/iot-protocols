@@ -53,7 +53,7 @@ public class Gb32960ServerHandler extends SimpleChannelInboundHandler<GbFrame> {
             return;
         }
         if (session == null) {
-            if (requireLogin) {
+            if (requireLogin && !dialect.allowedWithoutLogin(frame.command)) {
                 // 没登入就发数据：VIN 是终端自己报的，不能直接信；需要应答的回错误，其他的丢掉
                 log.warn("{} {} 未登入，拒绝处理 {}", ctx.channel(), frame.vin, frame);
                 if (dialect.hasResponseFlag() && needsReply(frame)) {

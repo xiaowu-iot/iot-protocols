@@ -194,7 +194,7 @@ class Hj1322Test {
         Hj1322.Activation act = new Hj1322.Activation();
         act.time = T;
         act.chipId = "CHIP000000000001";
-        act.publicKey = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        act.publicKey = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"; // SM2 公钥 64 字节，十六进制 128 位
         act.mein = MEIN;
         act.signR = new byte[]{1, 2, 3};
         act.signS = new byte[]{4, 5};

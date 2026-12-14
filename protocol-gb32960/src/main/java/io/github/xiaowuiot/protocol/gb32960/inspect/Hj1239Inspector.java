@@ -103,8 +103,14 @@ public class Hj1239Inspector extends Gb17691Inspector {
     protected boolean plausible(int cmd, byte[] d) {
         switch (cmd) {
             case Hj1239.REALTIME:
-            case Hj1239.REISSUE:
-                return d.length >= 8 && Hj1239.Realtime.decode(d).unparsed == 0;
+            case Hj1239.REISSUE: {
+                if (d.length < 8) {
+                    return false;
+                }
+                Hj1239.Realtime r = Hj1239.Realtime.decode(d);
+                // 自定义信息类型 0x81~0xFE（0x80 是补充数据流）
+                return r.unparsed == 0 || stoppedAtCustom(r.stopType, 0x81);
+            }
             case Hj1239.TIME_SYNC:
                 return d.length == 0 || d.length == 6;
             case Hj1239.REMOVAL_ALARM:
@@ -118,9 +124,8 @@ public class Hj1239Inspector extends Gb17691Inspector {
         }
     }
 
-    /** 登入、登出两个标准一样，分不出来时按 HJ 1239 */
     @Override
-    protected int preference() {
-        return 1;
+    protected boolean vinIdentifier() {
+        return true;
     }
 }

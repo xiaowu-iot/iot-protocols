@@ -104,8 +104,14 @@ public class Hj1322Inspector extends Gb17691Inspector {
     protected boolean plausible(int cmd, byte[] d) {
         switch (cmd) {
             case Hj1322.REALTIME:
-            case Hj1322.REISSUE:
-                return d.length >= 17 && Hj1322.Realtime.decode(d).unparsed == 0;
+            case Hj1322.REISSUE: {
+                if (d.length < 17) {
+                    return false;
+                }
+                Hj1322.Realtime r = Hj1322.Realtime.decode(d);
+                // 自定义信息类型 0x80~0xFE
+                return r.unparsed == 0 || stoppedAtCustom(r.stopType, 0x80);
+            }
             case Hj1322.REMOVAL_ALARM:
                 return d.length == 17;
             case Hj1322.TIME_SYNC:
@@ -117,5 +123,10 @@ public class Hj1322Inspector extends Gb17691Inspector {
             default:
                 return false;
         }
+    }
+
+    @Override
+    protected boolean vinIdentifier() {
+        return false;
     }
 }
