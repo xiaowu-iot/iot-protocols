@@ -1,5 +1,25 @@
 # 更新记录
 
+## 0.2.3
+
+所有模块版本号统一为 0.2.3。
+
+### protocol-core
+
+#### 新增
+
+- PROXY 协议（v1 文本、v2 二进制）：设备经 HAProxy / 云负载均衡（TLS 卸载）接入时拿设备真实地址。`TcpServer.setProxyProtocol(ProxyProtocol.of(trustedProxies, allowDirect, headerTimeoutMillis))`，默认关闭、不设置时和以前完全一样；自己写 `ServerBootstrap` 的用 `ProxyProtocol.install(pipeline)`
+  - 只认可信地址（IP 或 CIDR，`Cidr`）发来的 PROXY 头；可信来源的连接必须先发头，没有、格式不对、超时都断开
+  - 其他来源按 `allowDirect` 断开或直连，直连发来的 PROXY 头不认
+  - v2 LOCAL（负载均衡健康检查）直接关掉
+  - PROXY 头读完才往后放行 channelActive：连接数限制按真实 IP 计数，会话、原始报文记录、日志里是真实地址
+- `RealAddress.of(channel)` / `ip(channel)` / `proxied(channel)`：取设备真实地址
+- 新增依赖 `netty-codec-haproxy`（版本跟 netty-bom）
+
+#### 调整
+
+- 会话、连接数限制、原始报文记录、主动安全附件、1078 收流和对讲、809、HJ 212 激活里的对端地址改用 `RealAddress.of`（没开 PROXY 协议时结果不变）
+
 ## 0.2.2
 
 所有模块版本号统一为 0.2.2，只有 `protocol-gb32960` 有改动。

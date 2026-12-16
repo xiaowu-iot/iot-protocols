@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.hj212.server;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.github.xiaowuiot.protocol.hj212.Hj212Packet;
 import io.netty.channel.Channel;
 
@@ -91,7 +93,7 @@ public final class Hj212Activation {
      * 发 1001 的那条连接的远端地址（IP:端口），给管理员核对是哪台数采仪
      */
     public String remoteAddress() {
-        return String.valueOf(channel.remoteAddress());
+        return String.valueOf(RealAddress.of(channel));
     }
 
     /**
@@ -109,6 +111,6 @@ public final class Hj212Activation {
 
     @Override
     public String toString() {
-        return "Hj212Activation{" + hardwareSn() + ", CPUID=" + cpuId() + ", MAC=" + macs() + ", " + channel.remoteAddress() + '}';
+        return "Hj212Activation{" + hardwareSn() + ", CPUID=" + cpuId() + ", MAC=" + macs() + ", " + RealAddress.of(channel) + '}';
     }
 }

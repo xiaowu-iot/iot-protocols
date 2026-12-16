@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.jt809.link;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.github.xiaowuiot.protocol.codec.util.NettyFutures;
 import io.github.xiaowuiot.protocol.jt809.Jt809Config;
 import io.github.xiaowuiot.protocol.jt809.Jt809Message;
@@ -406,7 +408,7 @@ public class Jt809UpperPlatform {
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, Jt809Message msg) {
             if (msg.getMsgId() != Jt809Message.UP_CONNECT_REQ && lower != null && msg.getAccessCode() != lower.accessCode) {
-                log.warn("主链路 {} 接入码 {} 和登录时的 {} 不一致，丢弃 {}", ctx.channel().remoteAddress(),
+                log.warn("主链路 {} 接入码 {} 和登录时的 {} 不一致，丢弃 {}", RealAddress.of(ctx.channel()),
                         msg.getAccessCode(), lower.accessCode, msg);
                 return;
             }

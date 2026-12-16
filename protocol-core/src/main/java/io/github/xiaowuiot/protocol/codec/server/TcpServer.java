@@ -1,5 +1,6 @@
 package io.github.xiaowuiot.protocol.codec.server;
 
+import io.github.xiaowuiot.protocol.codec.proxy.ProxyProtocol;
 import io.github.xiaowuiot.protocol.codec.stats.IoStats;
 import io.github.xiaowuiot.protocol.codec.stats.RawMessageRecorder;
 import io.github.xiaowuiot.protocol.codec.util.NettyFutures;
@@ -49,6 +50,7 @@ public class TcpServer {
     private final RawMessageRecorder rawRecorder;
     private volatile ConnectionLimiter limiter;
     private volatile boolean rawRecording = true;
+    private volatile ProxyProtocol proxyProtocol;
 
     /**
      * 启停用锁而不是 synchronized：启停时要等端口绑定、线程池关闭，在虚拟线程上调用时 synchronized 会钉住载体线程
@@ -93,6 +95,11 @@ public class TcpServer {
             pipeline.addLast("rawRecorder", rawRecorder);
         }
         pipelineConfigurer.accept(pipeline);
+        ProxyProtocol proxy = proxyProtocol;
+        if (proxy != null) {
+            // 放在最前面：PROXY 头解析完才放行 channelActive，连接数限制、统计、会话看到的都是设备真实地址
+            proxy.install(pipeline);
+        }
     }
 
     public void start() throws InterruptedException {
@@ -135,7 +142,9 @@ public class TcpServer {
             boss.shutdownGracefully();
             throw e;
         }
-        log.info("{}已启动，{}:{}，空闲超时 {} 秒，{}", name, bindAddress == null ? "*" : bindAddress, getPort(), idleSeconds, epoll ? "epoll" : "nio");
+        ProxyProtocol proxy = proxyProtocol;
+        log.info("{}已启动，{}:{}，空闲超时 {} 秒，{}{}", name, bindAddress == null ? "*" : bindAddress, getPort(), idleSeconds,
+                epoll ? "epoll" : "nio", proxy == null ? "" : "，" + proxy.describe());
     }
 
     public void stop() {
@@ -171,6 +180,18 @@ public class TcpServer {
 
     public ConnectionLimiter getLimiter() {
         return limiter;
+    }
+
+    /**
+     * 前面有 HAProxy / 云负载均衡时打开 PROXY 协议，拿设备真实地址（见 {@link ProxyProtocol}）。
+     * 要在 {@link #start()} 之前设置；null 表示关闭（默认），行为和以前完全一样
+     */
+    public void setProxyProtocol(ProxyProtocol proxyProtocol) {
+        this.proxyProtocol = proxyProtocol;
+    }
+
+    public ProxyProtocol getProxyProtocol() {
+        return proxyProtocol;
     }
 
     /**

@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.jt1078.media;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
@@ -46,7 +48,7 @@ final class TalkSession extends SimpleChannelInboundHandler<WebSocketFrame> impl
         channel = ch;
         hub.subscribe(key, this);
         hub.subscribeAudio(key, this);
-        log.info("{} 开始对讲 {}", ch.remoteAddress(), key);
+        log.info("{} 开始对讲 {}", RealAddress.of(ch), key);
     }
 
     @Override
@@ -110,7 +112,7 @@ final class TalkSession extends SimpleChannelInboundHandler<WebSocketFrame> impl
 
     @Override
     public String id() {
-        return "对讲 " + (channel == null ? "?" : channel.remoteAddress());
+        return "对讲 " + (channel == null ? "?" : RealAddress.of(channel));
     }
 
     @Override
@@ -118,7 +120,7 @@ final class TalkSession extends SimpleChannelInboundHandler<WebSocketFrame> impl
         hub.unsubscribeAudio(key, this);
         hub.unsubscribe(key, this);
         pending.release();
-        log.info("{} 结束对讲 {}，发给终端 {} 帧", ctx.channel().remoteAddress(), key, frames);
+        log.info("{} 结束对讲 {}，发给终端 {} 帧", RealAddress.of(ctx.channel()), key, frames);
         ctx.fireChannelInactive();
     }
 

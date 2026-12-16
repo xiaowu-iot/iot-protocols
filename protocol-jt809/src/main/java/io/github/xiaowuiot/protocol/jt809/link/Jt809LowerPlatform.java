@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.jt809.link;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.github.xiaowuiot.protocol.codec.util.NettyFutures;
 import io.github.xiaowuiot.protocol.jt809.Jt809Config;
 import io.github.xiaowuiot.protocol.jt809.Jt809Message;
@@ -695,13 +697,13 @@ public class Jt809LowerPlatform {
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, Jt809Message msg) {
             if (msg.getAccessCode() != config.getAccessCode()) {
-                log.warn("809 从链路 {} 接入码 {} 不对，断开", ctx.channel().remoteAddress(), msg.getAccessCode());
+                log.warn("809 从链路 {} 接入码 {} 不对，断开", RealAddress.of(ctx.channel()), msg.getAccessCode());
                 ctx.close();
                 return;
             }
             boolean authed = Boolean.TRUE.equals(ctx.channel().attr(DOWN_AUTHED).get());
             if (msg.getMsgId() != Jt809Message.DOWN_CONNECT_REQ && !authed) {
-                log.warn("809 从链路 {} 没有登录就发 {}，断开", ctx.channel().remoteAddress(), msg);
+                log.warn("809 从链路 {} 没有登录就发 {}，断开", RealAddress.of(ctx.channel()), msg);
                 ctx.close();
                 return;
             }

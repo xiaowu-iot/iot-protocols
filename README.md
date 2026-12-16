@@ -113,6 +113,7 @@ flowchart TB
 - **应答匹配**：下发时先登记再发送，应答按"设备号 + 流水号"（或按消息类型）对回；超时、发送失败都会让调用方立刻拿到结果。
 - **原始报文记录可关**：`TcpServer.setRawRecording(false)`（各服务的 Builder 里是 `rawRecording(false)`），上层自己记录原始报文时关掉，省一份内存；默认打开。
 - **端口 0**：配置成 0 时由系统分配端口，`getPort()` 启动后返回实际绑定的端口。
+- **PROXY 协议**：设备走 TLS 时一般在 HAProxy / 云负载均衡上卸载 TLS，平台看到的对端是负载均衡。`TcpServer.setProxyProtocol(ProxyProtocol.of(可信地址, 是否允许直连, 超时))` 打开后，来自可信地址的连接先读 PROXY 头（v1 文本、v2 二进制自动识别），读完才往后放行 channelActive，连接数限制、会话、原始报文记录看到的都是设备真实地址；没有或读不出 PROXY 头的连接断开，健康检查（v2 LOCAL）直接关掉。真实地址用 `RealAddress.of(channel)` 取，没开时就是 `channel.remoteAddress()`。自己写 `ServerBootstrap` 的服务在 `initChannel` 最后调 `proxyProtocol.install(pipeline)`。默认关闭。
 - **虚拟线程**：启停、809 链路这些要等待的地方不用 Netty 的 `sync()` / `await()`（内部是 `synchronized` + `Object.wait`，JDK 21~23 上会钉住载体线程），改用 `NettyFutures` 和 `ReentrantLock`。
 
 ### 2. JT/T 808

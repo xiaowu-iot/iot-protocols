@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.adas;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.github.xiaowuiot.protocol.jt808.Jt808Header;
 import io.github.xiaowuiot.protocol.jt808.Jt808Message;
 import io.github.xiaowuiot.protocol.jt808.MessageId;
@@ -85,7 +87,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
         switch (m.getMsgId()) {
             case ActiveSafetyExtension.ALARM_ATTACHMENT_INFO:
                 info = m.getBody();
-                log.info("{} 报警附件信息：报警编号 {}，{} 个附件 {}", ctx.channel().remoteAddress(), info.alarmNo,
+                log.info("{} 报警附件信息：报警编号 {}，{} 个附件 {}", RealAddress.of(ctx.channel()), info.alarmNo,
                         info.files.size(), info.files);
                 reply(ctx, m.getHeader(), GeneralResponse.SUCCESS);
                 break;
@@ -93,7 +95,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
                 FileInfo f = m.getBody();
                 String reason = reject(f);
                 if (reason != null) {
-                    log.warn("{} 拒绝文件 {}：{}", ctx.channel().remoteAddress(), f, reason);
+                    log.warn("{} 拒绝文件 {}：{}", RealAddress.of(ctx.channel()), f, reason);
                     reply(ctx, m.getHeader(), GeneralResponse.FAILURE);
                     break;
                 }
@@ -165,11 +167,11 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
         }
         FileState s = files.get(c.name);
         if (s == null) {
-            log.warn("{} 收到未登记文件的数据 {}，丢弃", ctx.channel().remoteAddress(), c);
+            log.warn("{} 收到未登记文件的数据 {}，丢弃", RealAddress.of(ctx.channel()), c);
             return;
         }
         if (c.offset + c.data.length > s.info.size) {
-            log.warn("{} 数据超出文件大小 {}：{}，丢弃", ctx.channel().remoteAddress(), s.info.size, c);
+            log.warn("{} 数据超出文件大小 {}：{}，丢弃", RealAddress.of(ctx.channel()), s.info.size, c);
             return;
         }
         if (c.offset < 0) {
@@ -177,7 +179,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
         }
         if (s.storing) {
             // 正在交给平台存储，内容不能再变
-            log.warn("{} 文件 {} 正在存储，丢弃数据 {}", ctx.channel().remoteAddress(), c.name, c);
+            log.warn("{} 文件 {} 正在存储，丢弃数据 {}", RealAddress.of(ctx.channel()), c.name, c);
             return;
         }
         System.arraycopy(c.data, 0, s.data, (int) c.offset, c.data.length);
@@ -196,12 +198,12 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
         }
         if (s.storing) {
             // 终端等不到 0x9212 又发了一次 0x1212：存储完成后会统一应答，这里不重复交给平台
-            log.info("{} 文件 {} 正在存储，忽略重复的上传完成", ctx.channel().remoteAddress(), f.name);
+            log.info("{} 文件 {} 正在存储，忽略重复的上传完成", RealAddress.of(ctx.channel()), f.name);
             return;
         }
         List<Range> missing = s.missing();
         if (!missing.isEmpty()) {
-            log.warn("{} 文件 {} 缺 {} 段，要求补传 {}", ctx.channel().remoteAddress(), f.name, missing.size(), missing);
+            log.warn("{} 文件 {} 缺 {} 段，要求补传 {}", RealAddress.of(ctx.channel()), f.name, missing.size(), missing);
             send(ctx, req, ActiveSafetyExtension.FILE_UPLOAD_RESULT,
                     new UploadResult(f.name, f.type, UploadResult.RESEND,
                             missing.size() > MAX_RANGES ? missing.subList(0, MAX_RANGES) : missing));
@@ -215,14 +217,14 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
                 new UploadResult(f.name, f.type, UploadResult.COMPLETE, new ArrayList<>()));
         release(files.remove(f.name));
         done.add(f.name);
-        log.info("{} 文件 {} 收齐，{} 字节", ctx.channel().remoteAddress(), f.name, s.data.length);
+        log.info("{} 文件 {} 收齐，{} 字节", RealAddress.of(ctx.channel()), f.name, s.data.length);
         listener.onFile(info, s.info, s.data);
         boolean all = true;
         for (FileItem item : info.files) {
             all &= done.contains(item.name);
         }
         if (all) {
-            log.info("{} 报警 {} 的 {} 个附件全部收齐", ctx.channel().remoteAddress(), info.alarmNo, info.files.size());
+            log.info("{} 报警 {} 的 {} 个附件全部收齐", RealAddress.of(ctx.channel()), info.alarmNo, info.files.size());
             listener.onAllFiles(info);
         }
     }
@@ -234,7 +236,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
     private void storeAsync(ChannelHandlerContext ctx, Jt808Header req, FileState s) {
         AlarmAttachmentInfo alarm = info;
         s.storing = true;
-        log.info("{} 文件 {} 收齐，{} 字节，交给平台存储", ctx.channel().remoteAddress(), s.info.name, s.data.length);
+        log.info("{} 文件 {} 收齐，{} 字节，交给平台存储", RealAddress.of(ctx.channel()), s.info.name, s.data.length);
         CompletionStage<Void> stage;
         try {
             stage = asyncListener.onFile(alarm, s.info, s.data);
@@ -264,7 +266,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
             }
             release(s);
             done.add(name);
-            log.info("{} 文件 {} 存储完成", ctx.channel().remoteAddress(), name);
+            log.info("{} 文件 {} 存储完成", RealAddress.of(ctx.channel()), name);
             if (ctx.channel().isActive()) {
                 send(ctx, req, ActiveSafetyExtension.FILE_UPLOAD_RESULT,
                         new UploadResult(name, s.info.type, UploadResult.COMPLETE, new ArrayList<>()));
@@ -274,18 +276,18 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
                 all &= done.contains(item.name);
             }
             if (all) {
-                log.info("{} 报警 {} 的 {} 个附件全部存储完成", ctx.channel().remoteAddress(), alarm.alarmNo, alarm.files.size());
+                log.info("{} 报警 {} 的 {} 个附件全部存储完成", RealAddress.of(ctx.channel()), alarm.alarmNo, alarm.files.size());
                 asyncListener.onAllFiles(alarm);
             }
             return;
         }
         if (!current || !ctx.channel().isActive()) {
             // 连接断了（或者终端已经用新的 0x1211 从头重传）：终端下次连上来会重新上传
-            log.warn("{} 文件 {} 存储失败，连接已断开或文件已重传：{}", ctx.channel().remoteAddress(), name, e.toString());
+            log.warn("{} 文件 {} 存储失败，连接已断开或文件已重传：{}", RealAddress.of(ctx.channel()), name, e.toString());
             release(s);
             return;
         }
-        log.warn("{} 文件 {} 存储失败，要求终端重传整个文件：{}", ctx.channel().remoteAddress(), name, e.toString());
+        log.warn("{} 文件 {} 存储失败，要求终端重传整个文件：{}", RealAddress.of(ctx.channel()), name, e.toString());
         s.received.clear();
         List<Range> all = new ArrayList<>();
         all.add(new Range(0, s.info.size));
@@ -301,7 +303,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
         if (!files.isEmpty()) {
-            log.warn("{} 连接断开，{} 个文件没传完：{}", ctx.channel().remoteAddress(), files.size(), files.keySet());
+            log.warn("{} 连接断开，{} 个文件没传完：{}", RealAddress.of(ctx.channel()), files.size(), files.keySet());
         }
         files.values().forEach(this::release);
         files.clear();
@@ -310,7 +312,7 @@ class AttachmentServerHandler extends SimpleChannelInboundHandler<Object> {
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-        log.warn("{} 附件连接异常，关闭：{}", ctx.channel().remoteAddress(), cause.toString());
+        log.warn("{} 附件连接异常，关闭：{}", RealAddress.of(ctx.channel()), cause.toString());
         ctx.close();
     }
 

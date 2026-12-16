@@ -7,7 +7,7 @@
     <parent>
         <groupId>io.github.xiaowuiot</groupId>
         <artifactId>iot-protocols</artifactId>
-        <version>0.2.2</version>
+        <version>0.2.3</version>
     </parent>
 
     <artifactId>protocol-core</artifactId>
@@ -18,6 +18,11 @@
         <dependency>
             <groupId>io.netty</groupId>
             <artifactId>netty-handler</artifactId>
+        </dependency>
+        <!-- PROXY 协议（v1 文本 / v2 二进制）：前面有 HAProxy、云负载均衡做 TLS 卸载时拿设备真实地址 -->
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-codec-haproxy</artifactId>
         </dependency>
         <!-- Linux 上自动使用 epoll 原生传输，其他系统自动退回 NIO -->
         <dependency>

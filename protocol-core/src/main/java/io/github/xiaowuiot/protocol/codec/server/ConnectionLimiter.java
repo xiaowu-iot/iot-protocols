@@ -49,7 +49,8 @@ public class ConnectionLimiter extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelActive(ChannelHandlerContext ctx) {
-        String ip = ip(ctx.channel().remoteAddress());
+        // 开了 PROXY 协议时按设备真实 IP 计数，不然所有连接都算在负载均衡一个 IP 上
+        String ip = ip(io.github.xiaowuiot.protocol.codec.proxy.RealAddress.of(ctx.channel()));
         int n = total.incrementAndGet();
         AtomicInteger c = perIp.computeIfAbsent(ip, k -> new AtomicInteger());
         int m = c.incrementAndGet();

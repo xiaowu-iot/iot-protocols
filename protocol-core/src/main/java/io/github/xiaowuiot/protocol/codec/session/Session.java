@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.codec.session;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.util.AttributeKey;
@@ -104,6 +106,6 @@ public class Session {
 
     @Override
     public String toString() {
-        return protocol + ":" + deviceId + channel.remoteAddress();
+        return protocol + ":" + deviceId + RealAddress.of(channel);
     }
 }

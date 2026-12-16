@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.codec.stats;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.github.xiaowuiot.protocol.codec.session.Session;
 import io.github.xiaowuiot.protocol.codec.util.HexUtils;
 import io.netty.buffer.ByteBuf;
@@ -116,7 +118,7 @@ public class RawMessageRecorder extends ChannelDuplexHandler {
         int n = Math.min(buf.readableBytes(), MAX_BYTES);
         byte[] data = new byte[n];
         buf.getBytes(buf.readerIndex(), data);
-        Record r = new Record(System.currentTimeMillis(), direction, String.valueOf(ch.remoteAddress()), data, buf.readableBytes() > MAX_BYTES);
+        Record r = new Record(System.currentTimeMillis(), direction, String.valueOf(RealAddress.of(ch)), data, buf.readableBytes() > MAX_BYTES);
         Session session = ch.attr(Session.KEY).get();
         if (session == null) {
             // 还不知道是哪台设备，先存在连接上

@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.jt1078.media;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.github.xiaowuiot.protocol.codec.util.NettyFutures;
 import io.github.xiaowuiot.protocol.jt1078.FrameAssembler;
 import io.github.xiaowuiot.protocol.jt1078.Jt1078Packet;
@@ -290,11 +292,11 @@ public class MediaServer {
                 }
                 if (!hub.authorizer().allowPublish(key)) {
                     if (streams.isEmpty()) {
-                        log.warn("{} 推流 {} 没有经过平台请求，断开", ctx.channel().remoteAddress(), key);
+                        log.warn("{} 推流 {} 没有经过平台请求，断开", RealAddress.of(ctx.channel()), key);
                         ctx.close();
                     } else {
                         // 同一条连接上别的通道是平台请求过的：只丢这个通道的数据，不影响正在看的通道
-                        log.warn("{} 推流 {} 没有经过平台请求，丢弃这个通道的数据", ctx.channel().remoteAddress(), key);
+                        log.warn("{} 推流 {} 没有经过平台请求，丢弃这个通道的数据", RealAddress.of(ctx.channel()), key);
                         rejected.add(key);
                     }
                     return;
@@ -304,10 +306,10 @@ public class MediaServer {
                 streams.put(key, s);
                 uplinks.put(key, new Uplink(ch, p.sim, p.sim.length() / 2, p.channel));
                 assemblers.put(key, new FrameAssembler());
-                log.info("{} 推流 {}（{}）", ctx.channel().remoteAddress(), key, Jt1078Packet.payloadName(p.payloadType));
+                log.info("{} 推流 {}（{}）", RealAddress.of(ctx.channel()), key, Jt1078Packet.payloadName(p.payloadType));
             } else if (s.isClosed()) {
                 // 没人看了、平台已经下发 0x9102，终端还在推：断开连接，终端就停了
-                log.info("{} 流 {} 已关闭，断开推流连接", ctx.channel().remoteAddress(), key);
+                log.info("{} 流 {} 已关闭，断开推流连接", RealAddress.of(ctx.channel()), key);
                 ctx.close();
                 return;
             }
@@ -328,14 +330,14 @@ public class MediaServer {
         @Override
         public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
             if (evt instanceof IdleStateEvent) {
-                log.info("{} 推流连接 30 秒没有数据，断开", ctx.channel().remoteAddress());
+                log.info("{} 推流连接 30 秒没有数据，断开", RealAddress.of(ctx.channel()));
                 ctx.close();
             }
         }
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            log.warn("{} 推流连接异常：{}", ctx.channel().remoteAddress(), cause.toString());
+            log.warn("{} 推流连接异常：{}", RealAddress.of(ctx.channel()), cause.toString());
             ctx.close();
         }
     }
@@ -445,7 +447,7 @@ public class MediaServer {
 
         @Override
         public String id() {
-            return String.valueOf(channel == null ? "?" : channel.remoteAddress());
+            return String.valueOf(channel == null ? "?" : RealAddress.of(channel));
         }
 
         @Override

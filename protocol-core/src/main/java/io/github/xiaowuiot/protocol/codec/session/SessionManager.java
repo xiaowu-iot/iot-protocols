@@ -1,5 +1,7 @@
 package io.github.xiaowuiot.protocol.codec.session;
 
+import io.github.xiaowuiot.protocol.codec.proxy.RealAddress;
+
 import io.netty.channel.Channel;
 import io.netty.util.AttributeKey;
 import org.slf4j.Logger;
@@ -47,7 +49,7 @@ public class SessionManager {
         channel.attr(Session.KEY).set(session);
         Session old = sessions.put(deviceId, session);
         if (old != null && old.getChannel() != channel) {
-            log.info("设备 {} 重新上线，关闭旧连接 {}", deviceId, old.getChannel().remoteAddress());
+            log.info("设备 {} 重新上线，关闭旧连接 {}", deviceId, RealAddress.of(old.getChannel()));
             old.getChannel().attr(Session.KEY).set(null);
             old.close();
             fireOffline(old, true);
