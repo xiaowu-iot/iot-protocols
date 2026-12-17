@@ -363,7 +363,8 @@ flowchart TD
     A["FrameAssembler 交出一帧"] --> B{"视频？"}
     B -->|音频| X["G.711A/U、ADPCM 解成 16 位 PCM；AAC 去掉海思头原样转发<br/>发给 /live/{流}.audio 的收听者（写不进去就丢这一块）"]
     B -->|视频| C["H264.split：按起始码拆 NAL"]
-    C --> D["FlvMuxer.sort：分拣 SPS / PPS / VPS 和图像 NAL"]
+    C --> C2["H264.detectHevc：按参数集认编码（VPS 40 01 是 H.265，SPS 67 + profile 是 H.264）<br/>终端负载类型填错时以参数集为准，没有参数集的帧沿用上次认出的编码"]
+    C2 --> D["FlvMuxer.sort：分拣 SPS / PPS / VPS 和图像 NAL"]
     D --> E["时间戳：包里是显示时间 PTS，减去首帧时间<br/>有 B 帧时按最大回退量估算重排延迟：DTS = PTS − 延迟（严格递增），CTS = PTS − DTS<br/>倒退超过 1 秒或跳变超过 10 秒，按上一帧 +40ms 续上"]
     E --> F{"SPS / PPS 变了？<br/>（H.265 还要有 VPS）"}
     F -->|是| G["重建序列头（AVC / HEVC），发给所有观看者"]

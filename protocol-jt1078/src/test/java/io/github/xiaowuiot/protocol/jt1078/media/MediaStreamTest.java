@@ -141,6 +141,65 @@ class MediaStreamTest {
         }
     }
 
+    private static final byte[] HEVC_VPS = hex("00000001 40010C01FFFF01600000030090000003000003005D959809");
+    private static final byte[] HEVC_SPS = hex("00000001 420101016000000300900000030000030078A003C08010E58D8D923C80F0040000FA000017700402");
+    private static final byte[] HEVC_PPS = hex("00000001 4401C172B46240");
+    private static final byte[] HEVC_IDR = hex("00000001 2601AF1C8060");
+
+    private static byte[] hex(String s) {
+        s = s.replace(" ", "");
+        byte[] b = new byte[s.length() / 2];
+        for (int i = 0; i < b.length; i++) {
+            b[i] = (byte) Integer.parseInt(s.substring(2 * i, 2 * i + 2), 16);
+        }
+        return b;
+    }
+
+    /** 第一个视频 tag（序列头）里的编码 ID */
+    private static int firstVideoCodec(Recorder r) {
+        for (byte[] c : r.chunks) {
+            if (c.length > 12 && c[0] == 9) {
+                return c[11] & 0x0F;
+            }
+        }
+        return -1;
+    }
+
+    @Test
+    void hevcLabelledAsH264IsDetectedByParameterSets() {
+        MediaStream s = new MediaStream("k");
+        Recorder r = new Recorder();
+        s.addSubscriber(r);
+        frame(s, new FrameAssembler(), Jt1078Packet.PT_H264, Jt1078Packet.TYPE_I, 1000,
+                HEVC_VPS, HEVC_SPS, HEVC_PPS, HEVC_IDR);
+        assertEquals(FlvMuxer.CODEC_HEVC, firstVideoCodec(r));
+        assertEquals("H.265", s.payload());
+        assertEquals(3, r.chunks.size(), "文件头、序列头、关键帧");
+    }
+
+    @Test
+    void h264LabelledAsH265IsDetectedByParameterSets() {
+        MediaStream s = new MediaStream("k");
+        Recorder r = new Recorder();
+        s.addSubscriber(r);
+        FrameAssembler a = new FrameAssembler();
+        frame(s, a, Jt1078Packet.PT_H265, Jt1078Packet.TYPE_I, 1000, SPS, PPS, IDR);
+        // 后面的 P 帧没有参数集，沿用认出来的编码
+        frame(s, a, Jt1078Packet.PT_H265, Jt1078Packet.TYPE_P, 1040, SLICE);
+        assertEquals(FlvMuxer.CODEC_AVC, firstVideoCodec(r));
+        assertEquals("H.264", s.payload());
+        assertEquals(4, r.chunks.size());
+        assertEquals(FlvMuxer.CODEC_AVC, r.chunks.get(3)[11] & 0x0F);
+    }
+
+    @Test
+    void detectHevcNeedsParameterSets() {
+        assertEquals(Boolean.TRUE, H264.detectHevc(H264.split(HEVC_VPS)));
+        assertEquals(Boolean.FALSE, H264.detectHevc(H264.split(SPS)));
+        assertEquals(null, H264.detectHevc(H264.split(SLICE)));
+        assertEquals(null, H264.detectHevc(H264.split(HEVC_IDR)));
+    }
+
     @Test
     void imaAdpcmDecodes() {
         // 状态：上一个采样 1000、步长索引 0；数据 0x77：两个采样都往上走

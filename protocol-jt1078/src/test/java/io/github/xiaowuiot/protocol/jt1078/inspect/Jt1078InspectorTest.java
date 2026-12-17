@@ -47,6 +47,18 @@ class Jt1078InspectorTest {
     }
 
     @Test
+    void wrongPayloadTypeIsReported() {
+        byte[] hevcKey = {0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01,
+                0, 0, 0, 1, 0x44, 0x01, (byte) 0xC1, 0x72, 0, 0, 1, 0x26, 0x01, (byte) 0xAF, 0x1C};
+        ByteBuf out = Unpooled.buffer();
+        new Jt1078Packet(Jt1078Packet.PT_H264, true, 1, "013800138000", 1, Jt1078Packet.TYPE_I, Jt1078Packet.ATOMIC, 1000, 0, 40, hevcKey)
+                .encode(out, 6);
+        Frame video = inspector.inspect(ByteBufUtil.getBytes(out)).get(0);
+        assertTrue(video.getProblems().stream().anyMatch(p -> p.contains("参数集是 H.265")), video.getProblems().toString());
+        assertTrue(video.getFields().get(1).getChildren().get(0).getValue().contains("VPS"));
+    }
+
+    @Test
     void tenByteSim() {
         List<Frame> frames = inspector.inspect(packets(10));
         assertEquals(2, frames.size());

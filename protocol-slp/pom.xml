@@ -7,7 +7,7 @@
     <parent>
         <groupId>io.github.xiaowuiot</groupId>
         <artifactId>iot-protocols</artifactId>
-        <version>0.2.3</version>
+        <version>0.2.4</version>
     </parent>
 
     <artifactId>protocol-slp</artifactId>

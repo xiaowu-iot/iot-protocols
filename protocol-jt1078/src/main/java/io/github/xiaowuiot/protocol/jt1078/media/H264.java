@@ -89,4 +89,38 @@ public final class H264 {
     public static int hevcType(byte[] nal) {
         return (nal[0] >> 1) & 0x3F;
     }
+
+    /** H.264 SPS 第 2 字节 profile_idc 的取值 */
+    private static final int[] AVC_PROFILES = {66, 77, 88, 100, 110, 122, 244, 44, 83, 86, 118, 128, 134, 135, 138, 139};
+
+    /**
+     * 按参数集认真实编码：有的终端负载类型填错（H.265 的流标成 98 H.264，或者反过来），
+     * 按标的类型封装，播放器拿到对不上的序列头会直接解码失败。
+     * <ul>
+     * <li>H.265 的 VPS / SPS：NAL 头两字节是 40 01 / 42 01（H.264 里对应的类型 0、2 实际不会出现）</li>
+     * <li>H.264 的 SPS：类型 7、nal_ref_idc 不为 0，第 2 字节是 profile_idc（66、77、100 等，H.265 这里是 01）</li>
+     * </ul>
+     *
+     * @return true 是 H.265，false 是 H.264，这一帧没有参数集判断不了返回 null
+     */
+    public static Boolean detectHevc(List<byte[]> nals) {
+        for (byte[] n : nals) {
+            if (n.length < 2) {
+                continue;
+            }
+            int b0 = n[0] & 0xFF;
+            int b1 = n[1] & 0xFF;
+            if ((b0 == 0x40 || b0 == 0x42) && b1 == 0x01) {
+                return Boolean.TRUE;
+            }
+            if ((b0 & 0x9F) == NAL_SPS && (b0 & 0x60) != 0 && n.length >= 4) {
+                for (int p : AVC_PROFILES) {
+                    if (b1 == p) {
+                        return Boolean.FALSE;
+                    }
+                }
+            }
+        }
+        return null;
+    }
 }

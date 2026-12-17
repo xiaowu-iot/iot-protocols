@@ -6,6 +6,7 @@ import io.github.xiaowuiot.protocol.codec.inspect.Frame;
 import io.github.xiaowuiot.protocol.codec.inspect.MessageInfo;
 import io.github.xiaowuiot.protocol.codec.inspect.ProtocolInspector;
 import io.github.xiaowuiot.protocol.jt1078.Jt1078Packet;
+import io.github.xiaowuiot.protocol.jt1078.media.H264;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -164,7 +165,10 @@ public class Jt1078Inspector implements ProtocolInspector {
             Field body = new Field("数据体", hl, n, r.hex(hl, Math.min(n, 64)) + (n > 64 ? "…" : ""), n + " 字节");
             fr.add(body);
             if (type <= Jt1078Packet.TYPE_B) {
-                nals(u, hl, hl + n, mpt & 0x7F, body);
+                String mismatch = nals(u, hl, hl + n, mpt & 0x7F, body);
+                if (mismatch != null) {
+                    fr.problem(mismatch);
+                }
             }
             if (sim.getValue() != null && sim.getValue().matches("0+")) {
                 fr.problem("SIM 卡号全是 0，终端可能没配置");
@@ -185,9 +189,21 @@ public class Jt1078Inspector implements ProtocolInspector {
         return ch == 36 ? "（驾驶员）" : ch == 37 ? "（车辆正前方）" : ch == 38 ? "（车前门）" : ch == 39 ? "（车厢前部）" : "";
     }
 
-    /** 找 00 00 01 起始码，列出 NAL 单元类型 */
-    private static void nals(byte[] u, int from, int to, int pt, Field body) {
-        boolean h265 = pt == Jt1078Packet.PT_H265;
+    /**
+     * 找 00 00 01 起始码，列出 NAL 单元类型。编码按参数集认（终端可能把负载类型填错），
+     * 和负载类型对不上时返回提示，否则返回 null
+     */
+    private static String nals(byte[] u, int from, int to, int pt, Field body) {
+        List<byte[]> heads = new ArrayList<>();
+        for (int i = from; i + 3 < to && heads.size() < 20; i++) {
+            if (u[i] == 0 && u[i + 1] == 0 && u[i + 2] == 1) {
+                heads.add(Arrays.copyOfRange(u, i + 3, Math.min(to, i + 7)));
+                i += 3;
+            }
+        }
+        Boolean detected = H264.detectHevc(heads);
+        boolean labelled = pt == Jt1078Packet.PT_H265;
+        boolean h265 = detected != null ? detected : labelled;
         int count = 0;
         for (int i = from; i + 3 < to && count < 20; i++) {
             if (u[i] == 0 && u[i + 1] == 0 && u[i + 2] == 1) {
@@ -203,6 +219,11 @@ public class Jt1078Inspector implements ProtocolInspector {
         if (count == 0) {
             body.value(body.getValue() + "，没有起始码（分包的中间部分）");
         }
+        if (detected != null && (pt == Jt1078Packet.PT_H264 || pt == Jt1078Packet.PT_H265) && detected != labelled) {
+            return "负载类型写的是 " + Jt1078Packet.payloadName(pt) + "，参数集是 " + (detected ? "H.265" : "H.264")
+                    + " 的，终端负载类型填错了（平台按参数集转封装）";
+        }
+        return null;
     }
 
     private static String h264Name(int t) {

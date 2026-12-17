@@ -36,6 +36,8 @@ public class MediaStream {
     private boolean closed;
     private ByteBuf sequenceHeader;
     private int codec = FlvMuxer.CODEC_AVC;
+    /** 从参数集认出来的编码，还没见过参数集是 null */
+    private Boolean detectedHevc;
     private byte[] vps;
     private byte[] sps;
     private byte[] pps;
@@ -174,9 +176,15 @@ public class MediaStream {
         frames.incrementAndGet();
         bytesIn.addAndGet(f.data.length);
         lastFrameAt = System.currentTimeMillis();
-        boolean hevc = f.payloadType == Jt1078Packet.PT_H265;
-        payload = Jt1078Packet.payloadName(f.payloadType);
-        FlvMuxer.Sorted s = FlvMuxer.sort(H264.split(f.data), hevc);
+        List<byte[]> nals = H264.split(f.data);
+        // 编码以参数集为准，负载类型只在还没见过参数集时参考：有的终端 H.265 的流标成 98（H.264）
+        Boolean detected = H264.detectHevc(nals);
+        if (detected != null) {
+            detectedHevc = detected;
+        }
+        boolean hevc = detectedHevc != null ? detectedHevc : f.payloadType == Jt1078Packet.PT_H265;
+        payload = detectedHevc != null ? (hevc ? "H.265" : "H.264") : Jt1078Packet.payloadName(f.payloadType);
+        FlvMuxer.Sorted s = FlvMuxer.sort(nals, hevc);
         if (baseTimestamp < 0) {
             baseTimestamp = f.timestamp;
         }
@@ -200,15 +208,16 @@ public class MediaStream {
         lastTagTimestamp = ts;
         boolean changed = false;
         // H.265 的序列头要 VPS + SPS + PPS，缺 VPS 时先不建，否则播放器按 HEVC 解 AVC 序列头会直接失败
+        int wantCodec = hevc ? FlvMuxer.CODEC_HEVC : FlvMuxer.CODEC_AVC;
         if (s.sps != null && s.pps != null && (!hevc || s.vps != null)
-                && (sps == null || !Arrays.equals(sps, s.sps) || !Arrays.equals(pps, s.pps))) {
+                && (sps == null || codec != wantCodec || !Arrays.equals(sps, s.sps) || !Arrays.equals(pps, s.pps))) {
             sps = s.sps;
             pps = s.pps;
             vps = s.vps;
             changed = true;
         }
         if (changed) {
-            codec = hevc ? FlvMuxer.CODEC_HEVC : FlvMuxer.CODEC_AVC;
+            codec = wantCodec;
             if (sequenceHeader != null) {
                 sequenceHeader.release();
             }
