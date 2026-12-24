@@ -4,10 +4,12 @@ import io.github.xiaowuiot.protocol.jt1078.media.FlvMuxer;
 import io.github.xiaowuiot.protocol.jt1078.media.H264;
 import io.github.xiaowuiot.protocol.jt1078.media.MediaStream;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -145,6 +147,30 @@ class Jt1078Test {
         assertEquals(80, got.get(4).getUnsignedMedium(4));
         got.forEach(ByteBuf::release);
         stream.close();
+    }
+
+    /** 录像索引里有坏记录的终端：结束时间是 6B0522183635、月份是 13。只跳过这两项，前后的录像和应答流水号都要在 */
+    @Test
+    void resourceListSkipsItemsWithInvalidTime() {
+        String tail = "0000000000000000" + "00" + "01" + "01" + "00100000";
+        ByteBuf b = Unpooled.wrappedBuffer(ByteBufUtil.decodeHexDump("0033" + "00000005"
+                + "05" + "261127140551" + "6B0522183635" + tail
+                + "01" + "261204090000" + "261204091500" + tail
+                + "02" + "261304090000" + "261304091500" + tail
+                + "03" + "261204090000" + "000000000000" + tail
+                + "04" + "261204091500" + "261204093000" + tail));
+        Jt1078Bodies.ResourceList list = Jt1078Bodies.ResourceList.decode(b, null);
+        assertEquals(0x33, list.getReplySerialNo());
+        assertEquals(2, list.getSkipped());
+        assertEquals(3, list.getItems().size());
+        assertEquals(1, list.getItems().get(0).getChannel());
+        assertEquals(LocalDateTime.of(2026, 12, 4, 9, 15), list.getItems().get(0).getEnd());
+        assertEquals(0x100000, list.getItems().get(0).getSize());
+        assertEquals(3, list.getItems().get(1).getChannel());
+        assertNull(list.getItems().get(1).getEnd());
+        assertEquals(4, list.getItems().get(2).getChannel());
+        assertEquals(0, b.readableBytes());
+        b.release();
     }
 
     private static FrameAssembler.Frame frame(byte[] data, int type, long ts) {

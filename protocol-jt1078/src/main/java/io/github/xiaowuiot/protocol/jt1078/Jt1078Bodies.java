@@ -2,12 +2,16 @@ package io.github.xiaowuiot.protocol.jt1078;
 
 import io.github.xiaowuiot.protocol.codec.util.BcdUtils;
 import io.github.xiaowuiot.protocol.codec.util.ByteBufUtils;
+import io.github.xiaowuiot.protocol.codec.util.RateLimitedLog;
 import io.github.xiaowuiot.protocol.jt808.Jt808Header;
 import io.github.xiaowuiot.protocol.jt808.body.HasReplySerial;
 import io.github.xiaowuiot.protocol.jt808.body.Jt808Body;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -283,25 +287,49 @@ public final class Jt1078Bodies {
     /**
      * 0x1205 终端上传音视频资源列表
      * <pre>应答流水号 WORD | 资源总数 DWORD | 资源 × N（每项 28 字节）</pre>
+     * 有的终端录像索引里有坏记录，起止时间不是合法的 BCD。每项长度固定，坏的那一项跳过并打日志，其余照常解析：
+     * 整条都不要的话，应答流水号也丢了，等列表的 0x9205 会一直等到超时。
      */
     public static final class ResourceList implements Jt808Body, HasReplySerial {
+        private static final int ITEM_LENGTH = 28;
+        private static final RateLimitedLog BAD_ITEM_LOG =
+                new RateLimitedLog(LoggerFactory.getLogger(ResourceList.class), 10_000);
+
         public final int replySerialNo;
         public final List<Resource> items;
+        private final int skipped;
 
         public ResourceList(int replySerialNo, List<Resource> items) {
+            this(replySerialNo, items, 0);
+        }
+
+        private ResourceList(int replySerialNo, List<Resource> items, int skipped) {
             this.replySerialNo = replySerialNo;
             this.items = items;
+            this.skipped = skipped;
         }
 
         public static ResourceList decode(ByteBuf b, Jt808Header h) {
             int serial = b.readUnsignedShort();
             long n = b.readUnsignedInt();
             List<Resource> list = new ArrayList<>();
-            for (long i = 0; i < n && b.readableBytes() >= 28; i++) {
-                list.add(new Resource(b.readUnsignedByte(), readTime(b), readTime(b), b.readLong(), b.readUnsignedByte(),
-                        b.readUnsignedByte(), b.readUnsignedByte(), b.readUnsignedInt()));
+            int skipped = 0;
+            for (long i = 0; i < n && b.readableBytes() >= ITEM_LENGTH; i++) {
+                ByteBuf item = b.readSlice(ITEM_LENGTH);
+                try {
+                    list.add(decodeItem(item));
+                } catch (IllegalArgumentException | DateTimeException e) {
+                    skipped++;
+                    BAD_ITEM_LOG.warn("录像列表里有一项时间不合法，已跳过：",
+                            (h == null ? "" : h.deviceId() + " ") + ByteBufUtil.hexDump(item, 0, ITEM_LENGTH), e);
+                }
             }
-            return new ResourceList(serial, list);
+            return new ResourceList(serial, list, skipped);
+        }
+
+        private static Resource decodeItem(ByteBuf b) {
+            return new Resource(b.readUnsignedByte(), readTime(b), readTime(b), b.readLong(), b.readUnsignedByte(),
+                    b.readUnsignedByte(), b.readUnsignedByte(), b.readUnsignedInt());
         }
 
         @Override
@@ -326,9 +354,14 @@ public final class Jt1078Bodies {
             return Collections.unmodifiableList(items);
         }
 
+        /** 解码时因为起止时间不合法跳过的项数，正常为 0 */
+        public int getSkipped() {
+            return skipped;
+        }
+
         @Override
         public String toString() {
-            return "ResourceList{" + items.size() + " 个资源}";
+            return "ResourceList{" + items.size() + " 个资源" + (skipped == 0 ? "" : "，跳过 " + skipped + " 个时间不合法的") + "}";
         }
     }
 
