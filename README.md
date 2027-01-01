@@ -783,7 +783,7 @@ flowchart LR
 
 ### 车辆智能监控平台（jt-platform）
 
-JT/T 808 全系列车辆监控平台，808、1078、809、主动安全、GB/T 32960、HJ 1239 的接入都用这个协议库。平台本身不开源。完整版的部署包、部署方案和逐讲教程在[学习站 learn.xiaowuiot.com](https://learn.xiaowuiot.com)，设备接入、协议对接按学习路线系统学；也可以微信扫码加入知识星球「小物学长的物联网实战营」，星球成员绑定后，学习站的星球同步内容免费看：
+JT/T 808 全系列车辆监控平台，808、1078、809、主动安全、GB/T 32960、HJ 1239 的接入都用这个协议库。平台本身不开源，设计思路和逐讲教程在[学习站 learn.xiaowuiot.com](https://learn.xiaowuiot.com)，设备接入、协议对接按学习路线系统学；也可以微信扫码加入知识星球「小物学长的物联网实战营」，星球成员绑定后，学习站的星球同步内容免费看：
 
 <p align="center">
   <img src="docs/zsxq-qrcode.jpg" width="360" alt="知识星球「小物学长的物联网实战营」二维码">
@@ -807,9 +807,10 @@ JT/T 808 全系列车辆监控平台，808、1078、809、主动安全、GB/T 32
 | **轨迹回放：超速分段着色、停留点** | **主动安全：ADAS / DSM 报警和附件** |
 | ![轨迹回放](docs/screenshots/jt-track.jpg) | ![主动安全](docs/screenshots/jt-adas.jpg) |
 
-### 环境监测平台（env-monitor）
+### 开源平台
 
-HJ212 环境在线监测平台，开源基础版在 <https://github.com/xiaowu-iot/env-monitor>，截图和在线演示见那个仓库。
+- [vehicle-hub](https://github.com/xiaowu-iot/vehicle-hub)：通用车辆设备平台，JT/T 808 / 1078 / 809、主动安全、GB/T 32960 接入
+- [env-hub](https://github.com/xiaowu-iot/env-hub)：HJ 212 环境监测设备平台，2005 / 2017 / 2025 三版混接
 
 ## 支持项目
 
